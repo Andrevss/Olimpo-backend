@@ -1,6 +1,7 @@
 ﻿// ============================================
 // Tests/WebhookControllerTests.cs
 // ============================================
+using System.Text.Json;
 using FluentAssertions;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
@@ -17,28 +18,17 @@ namespace Olimpo.Tests
 {
     public class WebhookControllerTests
     {
-        // Mocks (objetos falsos que simulam os repositórios)
-        private readonly Mock<IOrderRepository> _orderRepositoryMock;
-        private readonly Mock<IProductRepository> _productRepositoryMock;
-        private readonly Mock<IStockReservationRepository> _stockReservationRepositoryMock;
-        private readonly Mock<IMercadoPagoService> _mercadoPagoServiceMock;
-        private readonly Mock<IEmailService> _emailServiceMock;
-        private readonly Mock<ILogger<WebhooksController>> _loggerMock;
-        private readonly Mock<IConfiguration> _configurationMock;
+        private readonly Mock<IOrderRepository> _orderRepositoryMock = new();
+        private readonly Mock<IProductRepository> _productRepositoryMock = new();
+        private readonly Mock<IStockReservationRepository> _stockReservationRepositoryMock = new();
+        private readonly Mock<IMercadoPagoService> _mercadoPagoServiceMock = new();
+        private readonly Mock<IEmailService> _emailServiceMock = new();
+        private readonly Mock<ILogger<WebhooksController>> _loggerMock = new();
+        private readonly Mock<IConfiguration> _configurationMock = new();
         private readonly WebhooksController _controller;
 
         public WebhookControllerTests()
         {
-            // Criar mocks
-            _orderRepositoryMock = new Mock<IOrderRepository>();
-            _productRepositoryMock = new Mock<IProductRepository>();
-            _stockReservationRepositoryMock = new Mock<IStockReservationRepository>();
-            _mercadoPagoServiceMock = new Mock<IMercadoPagoService>();
-            _emailServiceMock = new Mock<IEmailService>();
-            _loggerMock = new Mock<ILogger<WebhooksController>>();
-            _configurationMock = new Mock<IConfiguration>();
-
-            // Criar controller com mocks
             _controller = new WebhooksController(
                 _orderRepositoryMock.Object,
                 _productRepositoryMock.Object,
@@ -51,356 +41,250 @@ namespace Olimpo.Tests
         }
 
         // ============================================
-        // TESTES DE PAGAMENTO APROVADO
+        // PAGAMENTO APROVADO
         // ============================================
 
         [Fact]
-        public async Task Webhook_PagamentoAprovado_DeveAtualizarStatusParaPago()
+        public async Task Aprovado_ComReservaAtiva_DeveMarcarPagoEConfirmarReserva()
         {
-            // ARRANGE (configurar cenário)
-            var order = CreateFakeOrder(1, OrderStatus.Pendente);
-            var product = CreateFakeProduct(1, stock: 10, reservedStock: 2);
-            var reservation = CreateFakeReservation(1, orderId: 1, productId: 1, quantity: 2);
+            var order = CreateFakeOrder(1, OrderStatus.Pendente, withItem: true);
+            var reservation = CreateFakeReservation(10, orderId: 1, productId: 1, variantId: 5, quantity: 2);
 
-            var paymentInfo = new MercadoPagoPaymentInfo
-            {
-                Status = "approved",
-                PaymentId = "123456",
-                Amount = 199.80m,
-                ExternalReference = "1"
-            };
-
-            // Configurar mocks para retornar dados falsos
-            _mercadoPagoServiceMock
-                .Setup(s => s.GetPaymentInfoAsync("123456"))
-                .ReturnsAsync(paymentInfo);
-
+            SetupPayment("approved");
+            _orderRepositoryMock.Setup(r => r.GetByIdAsync(1)).ReturnsAsync(order);
             _orderRepositoryMock
-                .Setup(r => r.GetByIdAsync(1))
-                .ReturnsAsync(order);
-
+                .Setup(r => r.TryUpdateStatusAsync(1, OrderStatus.Pago, It.IsAny<OrderStatus[]>()))
+                .ReturnsAsync(true);
             _stockReservationRepositoryMock
                 .Setup(r => r.GetByOrderIdAsync(1))
                 .ReturnsAsync(new List<StockReservation> { reservation });
-
             _stockReservationRepositoryMock
-                .Setup(r => r.ReleaseReservationAsync(reservation.Id))
-                .Callback(() =>
-                {
-                    if (!reservation.IsReleased)
-                    {
-                        reservation.IsReleased = true;
-                        product.ReservedStock -= reservation.Quantity;
-                    }
-                })
-                .Returns(Task.CompletedTask);
+                .Setup(r => r.ConfirmReservationAsync(reservation.Id))
+                .ReturnsAsync(true);
 
-            _productRepositoryMock
-                .Setup(r => r.GetByIdAsync(1))
-                .ReturnsAsync(product);
+            var result = await _controller.MercadoPagoWebhook(PaymentNotification());
 
-            _orderRepositoryMock
-                .Setup(r => r.UpdateStatusAsync(1, OrderStatus.Pago))
-                .ReturnsAsync(order);
-
-            _emailServiceMock
-                .Setup(s => s.SendOrderApprovedNotificationAsync(It.IsAny<Order>()))
-                .Returns(Task.CompletedTask);
-
-            var notification = new MercadoPagoNotification
-            {
-                Type = "payment",
-                Data = new NotificationData { Id = "123456" }
-            };
-
-            // ACT (executar o webhook)
-            var result = await _controller.MercadoPagoWebhook(notification);
-
-            // ASSERT (verificar resultados)
             result.Should().BeOfType<OkResult>();
-
-            // Verificar que atualizou status para Pago
-            _orderRepositoryMock.Verify(
-                r => r.UpdateStatusAsync(1, OrderStatus.Pago),
-                Times.Once
-            );
-
-            // Verificar que diminuiu estoque
+            _stockReservationRepositoryMock.Verify(r => r.ConfirmReservationAsync(reservation.Id), Times.Once);
             _productRepositoryMock.Verify(
-                r => r.UpdateAsync(It.Is<Product>(p => p.Stock == 8)),
-                Times.Once
-            );
-
-            // Verificar que liberou reserva
-            _stockReservationRepositoryMock.Verify(
-                r => r.ReleaseReservationAsync(reservation.Id),
-                Times.Once
-            );
-
-            _emailServiceMock.Verify(
-                s => s.SendOrderApprovedNotificationAsync(order),
-                Times.Once
-            );
-
-            product.ReservedStock.Should().Be(0);
+                r => r.DecreaseStockAsync(It.IsAny<long>(), It.IsAny<long?>(), It.IsAny<int>()), Times.Never);
+            _emailServiceMock.Verify(s => s.SendOrderApprovedNotificationAsync(order), Times.Once);
         }
 
         [Fact]
-        public async Task Webhook_PagamentoAprovado_PedidoJaPago_DeveIgnorar()
+        public async Task Aprovado_PedidoJaPago_DeveIgnorar()
         {
-            // ARRANGE
-            var order = CreateFakeOrder(1, OrderStatus.Pago); // Já está pago!
+            // Simula o segundo webhook "approved" (payment.created + payment.updated):
+            // a troca atômica de status falha, então nada mais acontece.
+            var order = CreateFakeOrder(1, OrderStatus.Pago, withItem: true);
 
-            var paymentInfo = new MercadoPagoPaymentInfo
-            {
-                Status = "approved",
-                PaymentId = "123456",
-                Amount = 199.80m,
-                ExternalReference = "1"
-            };
-
-            _mercadoPagoServiceMock
-                .Setup(s => s.GetPaymentInfoAsync("123456"))
-                .ReturnsAsync(paymentInfo);
-
+            SetupPayment("approved");
+            _orderRepositoryMock.Setup(r => r.GetByIdAsync(1)).ReturnsAsync(order);
             _orderRepositoryMock
-                .Setup(r => r.GetByIdAsync(1))
-                .ReturnsAsync(order);
+                .Setup(r => r.TryUpdateStatusAsync(1, OrderStatus.Pago, It.IsAny<OrderStatus[]>()))
+                .ReturnsAsync(false);
 
-            _emailServiceMock
-                .Setup(s => s.SendOrderApprovedNotificationAsync(It.IsAny<Order>()))
-                .Returns(Task.CompletedTask);
+            var result = await _controller.MercadoPagoWebhook(PaymentNotification());
 
-            var notification = new MercadoPagoNotification
-            {
-                Type = "payment",
-                Data = new NotificationData { Id = "123456" }
-            };
-
-            // ACT
-            var result = await _controller.MercadoPagoWebhook(notification);
-
-            // ASSERT
             result.Should().BeOfType<OkResult>();
-
-            // NÃO deve atualizar status (já está pago)
-            _orderRepositoryMock.Verify(
-                r => r.UpdateStatusAsync(It.IsAny<long>(), It.IsAny<OrderStatus>()),
-                Times.Never
-            );
-
-            _emailServiceMock.Verify(
-                s => s.SendOrderApprovedNotificationAsync(It.IsAny<Order>()),
-                Times.Never
-            );
+            _stockReservationRepositoryMock.Verify(r => r.ConfirmReservationAsync(It.IsAny<long>()), Times.Never);
+            _productRepositoryMock.Verify(
+                r => r.DecreaseStockAsync(It.IsAny<long>(), It.IsAny<long?>(), It.IsAny<int>()), Times.Never);
+            _emailServiceMock.Verify(s => s.SendOrderApprovedNotificationAsync(It.IsAny<Order>()), Times.Never);
         }
 
-        // ============================================
-        // TESTES DE PAGAMENTO RECUSADO
-        // ============================================
-
         [Fact]
-        public async Task Webhook_PagamentoRecusado_DeveLiberarEstoque()
+        public async Task Aprovado_DepoisDaReservaExpirar_DeveBaixarEstoqueDireto()
         {
-            // ARRANGE
-            var order = CreateFakeOrder(1, OrderStatus.Pendente);
-            var reservation = CreateFakeReservation(1, orderId: 1, productId: 1, quantity: 2);
+            // Cliente pagou depois de 30 min: o job já tinha liberado a reserva e cancelado o pedido.
+            var order = CreateFakeOrder(1, OrderStatus.Cancelado, withItem: true);
 
-            var paymentInfo = new MercadoPagoPaymentInfo
-            {
-                Status = "rejected",
-                PaymentId = "123456",
-                Amount = 199.80m,
-                ExternalReference = "1"
-            };
-
-            _mercadoPagoServiceMock
-                .Setup(s => s.GetPaymentInfoAsync("123456"))
-                .ReturnsAsync(paymentInfo);
-
+            SetupPayment("approved");
+            _orderRepositoryMock.Setup(r => r.GetByIdAsync(1)).ReturnsAsync(order);
             _orderRepositoryMock
-                .Setup(r => r.GetByIdAsync(1))
-                .ReturnsAsync(order);
-
+                .Setup(r => r.TryUpdateStatusAsync(1, OrderStatus.Pago, It.IsAny<OrderStatus[]>()))
+                .ReturnsAsync(true);
             _stockReservationRepositoryMock
                 .Setup(r => r.GetByOrderIdAsync(1))
-                .ReturnsAsync(new List<StockReservation> { reservation });
+                .ReturnsAsync(new List<StockReservation>());
 
-            _orderRepositoryMock
-                .Setup(r => r.UpdateStatusAsync(1, OrderStatus.Rejeitado))
-                .ReturnsAsync(order);
+            var result = await _controller.MercadoPagoWebhook(PaymentNotification());
 
-            var notification = new MercadoPagoNotification
-            {
-                Type = "payment",
-                Data = new NotificationData { Id = "123456" }
-            };
-
-            // ACT
-            var result = await _controller.MercadoPagoWebhook(notification);
-
-            // ASSERT
             result.Should().BeOfType<OkResult>();
-
-            // Verificar que atualizou status para Rejeitado
-            _orderRepositoryMock.Verify(
-                r => r.UpdateStatusAsync(1, OrderStatus.Rejeitado),
-                Times.Once
-            );
-
-            // Verificar que liberou reserva
-            _stockReservationRepositoryMock.Verify(
-                r => r.ReleaseReservationAsync(reservation.Id),
-                Times.Once
-            );
+            _productRepositoryMock.Verify(r => r.DecreaseStockAsync(1, 5, 2), Times.Once);
+            _emailServiceMock.Verify(s => s.SendOrderApprovedNotificationAsync(order), Times.Once);
         }
 
         // ============================================
-        // TESTES DE NOTIFICAÇÕES IGNORADAS
+        // PAGAMENTO RECUSADO
         // ============================================
 
         [Fact]
-        public async Task Webhook_TipoNaoEhPayment_DeveIgnorar()
+        public async Task Recusado_DeveManterReservaParaNovaTentativa()
         {
-            // ARRANGE
+            var order = CreateFakeOrder(1, OrderStatus.Pendente, withItem: true);
+
+            SetupPayment("rejected");
+            _orderRepositoryMock.Setup(r => r.GetByIdAsync(1)).ReturnsAsync(order);
+
+            var result = await _controller.MercadoPagoWebhook(PaymentNotification());
+
+            result.Should().BeOfType<OkResult>();
+            _orderRepositoryMock.Verify(r => r.UpdatePaymentInfoAsync(1, null, "rejected"), Times.Once);
+            _stockReservationRepositoryMock.Verify(r => r.ReleaseReservationAsync(It.IsAny<long>()), Times.Never);
+            _orderRepositoryMock.Verify(
+                r => r.TryUpdateStatusAsync(It.IsAny<long>(), It.IsAny<OrderStatus>(), It.IsAny<OrderStatus[]>()), Times.Never);
+        }
+
+        // ============================================
+        // NOTIFICAÇÕES IGNORADAS / INVÁLIDAS
+        // ============================================
+
+        [Fact]
+        public async Task TipoNaoEhPayment_DeveIgnorar()
+        {
             var notification = new MercadoPagoNotification
             {
-                Type = "merchant_order", // Não é payment!
+                Type = "merchant_order",
                 Data = new NotificationData { Id = "123" }
             };
 
-            // ACT
             var result = await _controller.MercadoPagoWebhook(notification);
 
-            // ASSERT
             result.Should().BeOfType<OkResult>();
-
-            // Não deve chamar nenhum repositório
-            _mercadoPagoServiceMock.Verify(
-                s => s.GetPaymentInfoAsync(It.IsAny<string>()),
-                Times.Never
-            );
+            _mercadoPagoServiceMock.Verify(s => s.GetPaymentInfoAsync(It.IsAny<string>()), Times.Never);
         }
 
         [Fact]
-        public async Task Webhook_SemPaymentId_DeveRetornarBadRequest()
+        public async Task SemPaymentId_DeveRetornarBadRequest()
         {
-            // ARRANGE
             var notification = new MercadoPagoNotification
             {
                 Type = "payment",
-                Data = new NotificationData { Id = "" } // ID vazio!
+                Data = new NotificationData { Id = "" }
             };
 
-            // ACT
             var result = await _controller.MercadoPagoWebhook(notification);
 
-            // ASSERT
             result.Should().BeOfType<BadRequestObjectResult>();
         }
 
-        // ============================================
-        // TESTES DE REEMBOLSO
-        // ============================================
-
         [Fact]
-        public async Task Webhook_Reembolso_DeveDevolver_EstoqueAoStock()
+        public void Notificacao_ComIdNumerico_DeveDesserializar()
         {
-            // ARRANGE - Pedido já estava Pago
-            var order = CreateFakeOrder(1, OrderStatus.Pago);
-            order.OrderItems = new List<OrderItem>
-            {
-                new OrderItem { ProductId = 1, Quantity = 2, ProductName = "Produto Teste", UnitPrice = 99.90m, TotalPrice = 199.80m }
-            };
+            var json = """{"type":"payment","action":"payment.updated","data":{"id":123456}}""";
 
-            var product = CreateFakeProduct(1, stock: 8, reservedStock: 0); // Estoque já diminuído
+            var notification = JsonSerializer.Deserialize<MercadoPagoNotification>(
+                json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
 
-            var paymentInfo = new MercadoPagoPaymentInfo
-            {
-                Status = "refunded",
-                PaymentId = "123456",
-                Amount = 199.80m,
-                ExternalReference = "1"
-            };
-
-            _mercadoPagoServiceMock
-                .Setup(s => s.GetPaymentInfoAsync("123456"))
-                .ReturnsAsync(paymentInfo);
-
-            _orderRepositoryMock
-                .Setup(r => r.GetByIdAsync(1))
-                .ReturnsAsync(order);
-
-            _productRepositoryMock
-                .Setup(r => r.GetByIdAsync(1))
-                .ReturnsAsync(product);
-
-            _orderRepositoryMock
-                .Setup(r => r.UpdateStatusAsync(1, OrderStatus.Cancelado))
-                .ReturnsAsync(order);
-
-            var notification = new MercadoPagoNotification
-            {
-                Type = "payment",
-                Data = new NotificationData { Id = "123456" }
-            };
-
-            // ACT
-            var result = await _controller.MercadoPagoWebhook(notification);
-
-            // ASSERT
-            result.Should().BeOfType<OkResult>();
-
-            // Verificar que DEVOLVEU o estoque (8 + 2 = 10)
-            _productRepositoryMock.Verify(
-                r => r.UpdateAsync(It.Is<Product>(p => p.Stock == 10)),
-                Times.Once
-            );
+            notification!.Data!.Id.Should().Be("123456");
         }
 
         // ============================================
-        // HELPERS - Criar objetos falsos
+        // REEMBOLSO
         // ============================================
 
-        private Order CreateFakeOrder(long id, OrderStatus status)
+        [Fact]
+        public async Task Reembolso_DePedidoPago_DeveDevolverEstoque()
         {
-            return new Order
+            var order = CreateFakeOrder(1, OrderStatus.Pago, withItem: true);
+
+            SetupPayment("refunded");
+            _orderRepositoryMock.Setup(r => r.GetByIdAsync(1)).ReturnsAsync(order);
+            _orderRepositoryMock
+                .Setup(r => r.TryUpdateStatusAsync(1, OrderStatus.Cancelado,
+                    It.Is<OrderStatus[]>(s => s.Contains(OrderStatus.Pago))))
+                .ReturnsAsync(true);
+
+            var result = await _controller.MercadoPagoWebhook(PaymentNotification());
+
+            result.Should().BeOfType<OkResult>();
+            _productRepositoryMock.Verify(r => r.IncreaseStockAsync(1, 5, 2), Times.Once);
+        }
+
+        [Fact]
+        public async Task Reembolso_Duplicado_NaoDeveDevolverEstoqueDuasVezes()
+        {
+            // O pedido já foi cancelado pelo primeiro webhook de reembolso.
+            var order = CreateFakeOrder(1, OrderStatus.Cancelado, withItem: true);
+
+            SetupPayment("refunded");
+            _orderRepositoryMock.Setup(r => r.GetByIdAsync(1)).ReturnsAsync(order);
+            _orderRepositoryMock
+                .Setup(r => r.TryUpdateStatusAsync(It.IsAny<long>(), It.IsAny<OrderStatus>(), It.IsAny<OrderStatus[]>()))
+                .ReturnsAsync(false);
+
+            var result = await _controller.MercadoPagoWebhook(PaymentNotification());
+
+            result.Should().BeOfType<OkResult>();
+            _productRepositoryMock.Verify(
+                r => r.IncreaseStockAsync(It.IsAny<long>(), It.IsAny<long?>(), It.IsAny<int>()), Times.Never);
+        }
+
+        // ============================================
+        // HELPERS
+        // ============================================
+
+        private void SetupPayment(string status)
+        {
+            _mercadoPagoServiceMock
+                .Setup(s => s.GetPaymentInfoAsync("123456"))
+                .ReturnsAsync(new MercadoPagoPaymentInfo
+                {
+                    Status = status,
+                    PaymentId = "123456",
+                    Amount = 199.80m,
+                    ExternalReference = "1"
+                });
+        }
+
+        private static MercadoPagoNotification PaymentNotification() => new()
+        {
+            Type = "payment",
+            Data = new NotificationData { Id = "123456" }
+        };
+
+        private static Order CreateFakeOrder(long id, OrderStatus status, bool withItem)
+        {
+            var order = new Order
             {
                 Id = id,
                 NomeCompleto = "Teste",
                 Email = "teste@teste.com",
-                Telefone = "85999887766",
+                Telefone = "+5585999887766",
                 Status = status,
                 Total = 199.80m,
                 OrderItems = new List<OrderItem>()
             };
-        }
 
-        private Product CreateFakeProduct(long id, int stock, int reservedStock)
-        {
-            return new Product
+            if (withItem)
             {
-                Id = id,
-                Name = "Produto Teste",
-                Price = 99.90m,
-                Stock = stock,
-                ReservedStock = reservedStock,
-                IsActive = true,
-                CategoryId = 1
-            };
+                order.OrderItems.Add(new OrderItem
+                {
+                    ProductId = 1,
+                    ProductVariantId = 5,
+                    Size = "M",
+                    Quantity = 2,
+                    ProductName = "Produto Teste",
+                    UnitPrice = 99.90m,
+                    TotalPrice = 199.80m
+                });
+            }
+
+            return order;
         }
 
-        private StockReservation CreateFakeReservation(long id, long orderId, long productId, int quantity)
+        private static StockReservation CreateFakeReservation(long id, long orderId, long productId, long? variantId, int quantity)
         {
             return new StockReservation
             {
                 Id = id,
                 OrderId = orderId,
                 ProductId = productId,
+                ProductVariantId = variantId,
                 Quantity = quantity,
                 ExpireAt = DateTime.UtcNow.AddMinutes(30),
-                IsReleased = false,
-                Product = CreateFakeProduct(productId, stock: 10, reservedStock: quantity)
+                IsReleased = false
             };
         }
     }

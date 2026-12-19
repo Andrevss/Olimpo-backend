@@ -28,7 +28,7 @@ namespace Olimpo.ProductAPI.Services
                 string.IsNullOrWhiteSpace(senderEmail) ||
                 string.IsNullOrWhiteSpace(senderPassword))
             {
-                _logger.LogWarning("ConfiguraÁ„o de email incompleta. Email de notificaÁ„o n„o enviado.");
+                _logger.LogWarning("Configura√ß√£o de email incompleta. Email de notifica√ß√£o n√£o enviado.");
                 return;
             }
 
@@ -53,13 +53,13 @@ namespace Olimpo.ProductAPI.Services
                 _logger.LogInformation("Email administrativo enviado para {EmailDestino}, pedido {OrderId}", notificationTo, order.Id);
             }
 
-            // 2) Email do cliente (mensagem cl·ssica)
+            // 2) Email do cliente (mensagem cl√°ssica)
             if (!string.IsNullOrWhiteSpace(order.Email))
             {
                 var customerSubject = $"Seu pedido #{order.Id} foi confirmado - OLIMPO";
                 var customerBody = BuildCustomerEmailBody(order);
                 await SendEmailAsync(smtpClient, senderEmail, senderName, order.Email, customerSubject, customerBody);
-                _logger.LogInformation("Email de confirmaÁ„o enviado para cliente {ClientEmail}, pedido {OrderId}", order.Email, order.Id);
+                _logger.LogInformation("Email de confirma√ß√£o enviado para cliente {ClientEmail}, pedido {OrderId}", order.Email, order.Id);
             }
         }
 
@@ -115,7 +115,7 @@ namespace Olimpo.ProductAPI.Services
             if (hasDeliveryAddress)
             {
                 sb.AppendLine("Entrega: Sim");
-                sb.AppendLine($"EndereÁo: {order.Rua}, {order.Numero}");
+                sb.AppendLine($"Endere√ßo: {order.Rua}, {order.Numero}");
                 sb.AppendLine($"Bairro: {order.Bairro}");
                 sb.AppendLine($"Cidade/UF: {order.Cidade} - {order.Estado}");
                 sb.AppendLine($"CEP: {order.Cep}");
@@ -127,7 +127,7 @@ namespace Olimpo.ProductAPI.Services
             }
             else
             {
-                sb.AppendLine("Entrega: N„o informada (possÌvel retirada)");
+                sb.AppendLine("Entrega: N√£o informada (poss√≠vel retirada)");
             }
 
             return sb.ToString();
@@ -137,7 +137,7 @@ namespace Olimpo.ProductAPI.Services
         {
             var sb = new StringBuilder();
 
-            sb.AppendLine($"Ol·, {order.NomeCompleto}!");
+            sb.AppendLine($"Ol√°, {order.NomeCompleto}!");
             sb.AppendLine();
             sb.AppendLine("Recebemos seu pagamento e seu pedido foi confirmado com sucesso.");
             sb.AppendLine("Obrigado por comprar com a OLIMPO.");
@@ -154,7 +154,7 @@ namespace Olimpo.ProductAPI.Services
             }
 
             sb.AppendLine();
-            sb.AppendLine("Assim que houver atualizaÁ„o de envio, vocÍ ser· informado.");
+            sb.AppendLine("Assim que houver atualiza√ß√£o de envio, voc√™ ser√° informado.");
             sb.AppendLine();
             sb.AppendLine("Atenciosamente,");
             sb.AppendLine("Equipe OLIMPO");

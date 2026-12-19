@@ -21,6 +21,13 @@ namespace Olimpo.ProductAPI.Controllers
         private readonly IConfiguration _configuration;
         private readonly ILogger<WebhooksController> _logger;
 
+        // Estados em que o pagamento já foi contabilizado (estoque já baixado).
+        private static readonly OrderStatus[] PaidStatuses = { OrderStatus.Pago, OrderStatus.Enviado, OrderStatus.Entregue };
+
+        // Estados a partir dos quais um pagamento aprovado pode marcar o pedido como Pago.
+        // Inclui Cancelado/Rejeitado: o cliente pode pagar depois de a reserva ter expirado.
+        private static readonly OrderStatus[] NotPaidStatuses = { OrderStatus.Pendente, OrderStatus.Cancelado, OrderStatus.Rejeitado };
+
         public WebhooksController(
             IOrderRepository orderRepository,
             IProductRepository productRepository,
@@ -45,12 +52,12 @@ namespace Olimpo.ProductAPI.Controllers
         {
             try
             {
-                _logger.LogInformation($"📨 Webhook recebido: Type={notification.Type}, Action={notification.Action}, PaymentId={notification.Data?.Id}");
+                _logger.LogInformation("📨 Webhook recebido: Type={Type}, Action={Action}, PaymentId={PaymentId}",
+                    notification.Type, notification.Action, notification.Data?.Id);
 
-                // Mercado Pago envia diferentes tipos de notificação
                 if (notification.Type != "payment")
                 {
-                    _logger.LogInformation($"⏭️ Tipo de notificação ignorado: {notification.Type}");
+                    _logger.LogInformation("⏭️ Tipo de notificação ignorado: {Type}", notification.Type);
                     return Ok();
                 }
 
@@ -60,234 +67,140 @@ namespace Olimpo.ProductAPI.Controllers
                     return BadRequest("Payment ID não encontrado");
                 }
 
-                if (!IsValidWebhookSignature(notification.Data.Id))
+                if (!IsValidWebhookSignature(notification.Data.Id, out var signatureProblem))
                 {
-                    _logger.LogWarning("⚠️ Assinatura de webhook inválida para payment {PaymentId}", notification.Data.Id);
+                    _logger.LogWarning("⚠️ Assinatura de webhook inválida para payment {PaymentId}: {Reason}",
+                        notification.Data.Id, signatureProblem);
                     return Unauthorized();
                 }
 
-                // Buscar informações do pagamento no Mercado Pago
+                // Nunca confiamos no corpo do webhook: buscamos o pagamento direto na API do Mercado Pago.
                 var paymentInfo = await _mercadoPagoService.GetPaymentInfoAsync(notification.Data.Id);
-
                 if (paymentInfo == null)
                 {
-                    _logger.LogWarning("⚠️ Informações de pagamento não encontradas para payment {PaymentId}", notification.Data.Id);
+                    _logger.LogWarning("⚠️ Pagamento {PaymentId} não encontrado no Mercado Pago", notification.Data.Id);
                     return NotFound();
                 }
 
-                _logger.LogInformation($"💳 Pagamento {paymentInfo.PaymentId}: Status={paymentInfo.Status}, Amount={paymentInfo.Amount}");
+                _logger.LogInformation("💳 Pagamento {PaymentId}: Status={Status}, Amount={Amount}",
+                    paymentInfo.PaymentId, paymentInfo.Status, paymentInfo.Amount);
 
-                // Tentar obter external_reference a partir do objeto paymentInfo (preenchido pelo serviço)
-                string? externalReferenceString = paymentInfo?.ExternalReference;
-
-                JsonElement? payment = null;
-
-                if (string.IsNullOrEmpty(externalReferenceString))
+                var externalReference = paymentInfo.ExternalReference;
+                if (string.IsNullOrEmpty(externalReference))
                 {
-                    // Se não tiver externalReference no paymentInfo, buscar detalhes diretamente na API do MercadoPago
-                    payment = await GetPaymentDetailsAsync(notification.Data.Id);
-                    if (!payment.HasValue || !payment.Value.TryGetProperty("external_reference", out var externalRef))
-                    {
-                        _logger.LogWarning($"⚠️ External reference não encontrado para payment {notification.Data.Id}");
-                        return NotFound();
-                    }
-
-                    externalReferenceString = externalRef.GetString();
+                    var payment = await GetPaymentDetailsAsync(notification.Data.Id);
+                    if (payment.HasValue && payment.Value.TryGetProperty("external_reference", out var externalRef))
+                        externalReference = externalRef.GetString();
                 }
 
-                if (string.IsNullOrEmpty(externalReferenceString))
+                if (string.IsNullOrEmpty(externalReference) || !long.TryParse(externalReference, out var orderId))
                 {
-                    _logger.LogWarning($"⚠️ External reference não encontrado para payment {notification.Data.Id}");
-                    return NotFound();
-                }
-
-                if (!long.TryParse(externalReferenceString, out var orderId))
-                {
-                    _logger.LogWarning($"⚠️ External reference inválido: {externalReferenceString}");
-                    return NotFound();
+                    // Pagamento que não é da loja (ou teste do painel): responde 200 para o MP não ficar reenviando.
+                    _logger.LogWarning("⚠️ External reference ausente/inválido para payment {PaymentId}: {Ref}",
+                        notification.Data.Id, externalReference);
+                    return Ok();
                 }
 
                 var order = await _orderRepository.GetByIdAsync(orderId);
-
                 if (order == null)
                 {
-                    _logger.LogWarning($"⚠️ Pedido {orderId} não encontrado");
-                    return NotFound();
+                    _logger.LogWarning("⚠️ Pedido {OrderId} não encontrado", orderId);
+                    return Ok();
                 }
 
-                _logger.LogInformation($"📦 Processando pedido {order.Id}: Status atual={order.Status}");
+                _logger.LogInformation("📦 Processando pedido {OrderId}: Status atual={Status}", order.Id, order.Status);
 
-                // Processar baseado no status do pagamento
-                await ProcessPaymentStatusAsync(order, paymentInfo.Status);
+                await ProcessPaymentStatusAsync(order, paymentInfo);
 
                 return Ok();
             }
             catch (Exception ex)
             {
-                _logger.LogError($"❌ Erro no webhook: {ex.Message}");
-                _logger.LogError($"Stack trace: {ex.StackTrace}");
-                return StatusCode(500, new { error = ex.Message });
+                // 500 faz o Mercado Pago reenviar a notificação depois. Os handlers são idempotentes.
+                _logger.LogError(ex, "❌ Erro no webhook");
+                return StatusCode(500);
             }
         }
 
-        private bool IsValidWebhookSignature(string dataId)
+        private async Task ProcessPaymentStatusAsync(Order order, MercadoPagoPaymentInfo paymentInfo)
         {
-            var secret = _configuration["MercadoPago:WebhookSecret"];
-            var shouldValidate = bool.TryParse(_configuration["MercadoPago:ValidateWebhookSignature"], out var validateFromConfig)
-                ? validateFromConfig
-                : !string.IsNullOrWhiteSpace(secret);
+            var paymentStatus = (paymentInfo.Status ?? string.Empty).ToLowerInvariant();
 
-            if (!shouldValidate)
+            switch (paymentStatus)
             {
-                return true;
-            }
-
-            if (string.IsNullOrWhiteSpace(secret))
-            {
-                return false;
-            }
-
-            if (!Request.Headers.TryGetValue("x-signature", out var signatureHeaderValues))
-            {
-                return false;
-            }
-
-            if (!Request.Headers.TryGetValue("x-request-id", out var requestIdHeaderValues))
-            {
-                return false;
-            }
-
-            var signatureHeader = signatureHeaderValues.ToString();
-            var requestId = requestIdHeaderValues.ToString();
-
-            if (string.IsNullOrWhiteSpace(signatureHeader) || string.IsNullOrWhiteSpace(requestId))
-            {
-                return false;
-            }
-
-            var ts = GetSignaturePart(signatureHeader, "ts");
-            var receivedV1 = GetSignaturePart(signatureHeader, "v1");
-
-            if (string.IsNullOrWhiteSpace(ts) || string.IsNullOrWhiteSpace(receivedV1))
-            {
-                return false;
-            }
-
-            var manifest = $"id:{dataId};request-id:{requestId};ts:{ts};";
-            using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secret));
-            var hashBytes = hmac.ComputeHash(Encoding.UTF8.GetBytes(manifest));
-            var expectedV1 = Convert.ToHexString(hashBytes).ToLowerInvariant();
-
-            return string.Equals(expectedV1, receivedV1, StringComparison.OrdinalIgnoreCase);
-        }
-
-        private static string? GetSignaturePart(string signatureHeader, string key)
-        {
-            var parts = signatureHeader.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
-
-            foreach (var part in parts)
-            {
-                var index = part.IndexOf('=');
-                if (index <= 0)
-                {
-                    continue;
-                }
-
-                var partKey = part[..index].Trim();
-                var partValue = part[(index + 1)..].Trim();
-
-                if (string.Equals(partKey, key, StringComparison.OrdinalIgnoreCase))
-                {
-                    return partValue;
-                }
-            }
-
-            return null;
-        }
-
-        private async Task ProcessPaymentStatusAsync(Order order, string paymentStatus)
-        {
-            switch (paymentStatus.ToLower())
-            {
-                case "approved": // ✅ PAGAMENTO APROVADO
-                    await HandleApprovedPayment(order);
+                case "approved":
+                    await HandleApprovedPayment(order, paymentInfo);
                     break;
 
-                case "rejected": // ❌ PAGAMENTO RECUSADO
-                case "cancelled": // ❌ PAGAMENTO CANCELADO
+                case "rejected":
+                case "cancelled":
                     await HandleRejectedOrCancelledPayment(order, paymentStatus);
                     break;
 
-                case "pending": // ⏳ PAGAMENTO PENDENTE
-                case "in_process": // ⏳ EM PROCESSAMENTO
-                case "in_mediation": // ⏳ EM MEDIAÇÃO
+                case "pending":
+                case "in_process":
+                case "in_mediation":
+                case "authorized":
                     await HandlePendingPayment(order, paymentStatus);
                     break;
 
-                case "refunded": // 💰 REEMBOLSADO
-                case "charged_back": // 💰 ESTORNADO
+                case "refunded":
+                case "charged_back":
                     await HandleRefundedPayment(order, paymentStatus);
                     break;
 
                 default:
-                    _logger.LogWarning($"⚠️ Status de pagamento desconhecido: {paymentStatus}");
+                    _logger.LogWarning("⚠️ Status de pagamento desconhecido: {Status}", paymentStatus);
                     break;
             }
         }
 
         // ✅ PAGAMENTO APROVADO
-        private async Task HandleApprovedPayment(Order order)
+        private async Task HandleApprovedPayment(Order order, MercadoPagoPaymentInfo paymentInfo)
         {
-            _logger.LogInformation($"✅ Pagamento APROVADO para pedido {order.Id}");
-
-            if (order.Status == OrderStatus.Pago)
+            if (order.Total > 0 && paymentInfo.Amount > 0 && paymentInfo.Amount < order.Total)
             {
-                _logger.LogInformation($"⏭️ Pedido {order.Id} já está pago, ignorando");
+                _logger.LogWarning("⚠️ Pedido {OrderId}: valor pago {Amount} menor que o total {Total}",
+                    order.Id, paymentInfo.Amount, order.Total);
+            }
+
+            // Troca atômica: se dois webhooks "approved" chegarem juntos
+            // (payment.created + payment.updated), só um passa daqui.
+            var transitioned = await _orderRepository.TryUpdateStatusAsync(order.Id, OrderStatus.Pago, NotPaidStatuses);
+            if (!transitioned)
+            {
+                _logger.LogInformation("⏭️ Pedido {OrderId} já estava pago, ignorando", order.Id);
                 return;
             }
 
-            // 1. Atualizar status do pedido
-            order.MercadoPagoPaymentStatus = "approved";
-            await _orderRepository.UpdateStatusAsync(order.Id, OrderStatus.Pago);
+            await _orderRepository.UpdatePaymentInfoAsync(order.Id, paymentStatus: "approved");
+            var previousStatus = order.Status;
 
-            // 2. Confirmar estoque (diminuir Stock real e liberar reserva)
-            var reservations = await _stockReservationRepository.GetByOrderIdAsync(order.Id);
+            // Confirma cada reserva (baixa o estoque físico e zera a reserva).
+            var reservations = (await _stockReservationRepository.GetByOrderIdAsync(order.Id)).ToList();
+            var confirmedItems = new HashSet<(long ProductId, long? VariantId)>();
 
             foreach (var reservation in reservations)
             {
-                if (reservation.ProductVariantId.HasValue)
-                {
-                    var variant = await _productRepository.GetVariantByIdAsync(reservation.ProductVariantId.Value);
-                    if (variant != null)
-                    {
-                        variant.Stock -= reservation.Quantity;
-                        variant.UpdatedAt = DateTime.UtcNow;
-                        await _productRepository.UpdateVariantAsync(variant);
-
-                        _logger.LogInformation($"📦 Variação {variant.Size} do produto {variant.ProductId}: Stock={variant.Stock}");
-                    }
-                }
-                else
-                {
-                    var product = await _productRepository.GetByIdAsync(reservation.ProductId);
-
-                    if (product != null)
-                    {
-                        // Diminui estoque real
-                        product.Stock -= reservation.Quantity;
-                        product.UpdatedAt = DateTime.UtcNow;
-
-                        await _productRepository.UpdateAsync(product);
-
-                        _logger.LogInformation($"📦 Produto {product.Name}: Stock={product.Stock}");
-                    }
-                }
-
-                // Marcar reserva como liberada
-                await _stockReservationRepository.ReleaseReservationAsync(reservation.Id);
+                if (await _stockReservationRepository.ConfirmReservationAsync(reservation.Id))
+                    confirmedItems.Add((reservation.ProductId, reservation.ProductVariantId));
             }
 
-            _logger.LogInformation($"✅ Pedido {order.Id} confirmado e estoque atualizado");
+            // Itens cuja reserva já tinha expirado (pagou depois do prazo):
+            // a peça não estava mais reservada, então baixamos direto do estoque.
+            foreach (var item in order.OrderItems)
+            {
+                if (confirmedItems.Contains((item.ProductId, item.ProductVariantId)))
+                    continue;
+
+                await _productRepository.DecreaseStockAsync(item.ProductId, item.ProductVariantId, item.Quantity);
+                _logger.LogWarning("⚠️ Pedido {OrderId} (status anterior {Previous}) pago sem reserva ativa: " +
+                                   "baixado {Qty}x {Product} {Size} direto do estoque. Confira se não ficou negativo.",
+                    order.Id, previousStatus, item.Quantity, item.ProductName, item.Size);
+            }
+
+            order.Status = OrderStatus.Pago;
+            _logger.LogInformation("✅ Pedido {OrderId} confirmado e estoque atualizado", order.Id);
 
             try
             {
@@ -300,96 +213,143 @@ namespace Olimpo.ProductAPI.Controllers
         }
 
         // ❌ PAGAMENTO RECUSADO/CANCELADO
+        // No Checkout Pro o cliente pode tentar de novo (outro cartão, Pix...) no MESMO link.
+        // Por isso NÃO liberamos a reserva aqui: ela continua até expirar, e o
+        // StockReservationCleanupService cancela o pedido se ninguém pagar.
         private async Task HandleRejectedOrCancelledPayment(Order order, string status)
         {
-            _logger.LogInformation($"❌ Pagamento {status.ToUpper()} para pedido {order.Id}");
+            _logger.LogInformation("❌ Pagamento {Status} para pedido {OrderId} (reserva mantida até expirar)", status, order.Id);
 
-            // 1. Atualizar status do pedido
-            var newStatus = status.ToLower() == "cancelled" ? OrderStatus.Cancelado : OrderStatus.Rejeitado;
-            order.MercadoPagoPaymentStatus = status;
-            await _orderRepository.UpdateStatusAsync(order.Id, newStatus);
+            if (PaidStatuses.Contains(order.Status))
+                return; // um pagamento recusado antigo não desfaz um pedido já pago
 
-            // 2. Liberar estoque reservado (devolver para disponível)
-            var reservations = await _stockReservationRepository.GetByOrderIdAsync(order.Id);
-
-            foreach (var reservation in reservations)
-            {
-                await _stockReservationRepository.ReleaseReservationAsync(reservation.Id);
-            }
-
-            _logger.LogInformation($"❌ Pedido {order.Id} {status} e estoque liberado");
+            await _orderRepository.UpdatePaymentInfoAsync(order.Id, paymentStatus: status);
         }
 
-        // ⏳ PAGAMENTO PENDENTE
+        // ⏳ PAGAMENTO PENDENTE (Pix gerado, boleto, análise...)
         private async Task HandlePendingPayment(Order order, string status)
         {
-            _logger.LogInformation($"⏳ Pagamento PENDENTE para pedido {order.Id}: {status}");
+            _logger.LogInformation("⏳ Pagamento pendente para pedido {OrderId}: {Status}", order.Id, status);
 
-            order.MercadoPagoPaymentStatus = status;
+            if (PaidStatuses.Contains(order.Status))
+                return;
 
-            // Mantém como Pendente, não mexe no estoque (reserva continua)
-            if (order.Status != OrderStatus.Pendente)
-            {
-                await _orderRepository.UpdateStatusAsync(order.Id, OrderStatus.Pendente);
-            }
+            await _orderRepository.UpdatePaymentInfoAsync(order.Id, paymentStatus: status);
         }
 
         // 💰 REEMBOLSO/ESTORNO
         private async Task HandleRefundedPayment(Order order, string status)
         {
-            _logger.LogInformation($"💰 Pagamento {status.ToUpper()} para pedido {order.Id}");
+            _logger.LogInformation("💰 Pagamento {Status} para pedido {OrderId}", status, order.Id);
 
-            // 1. Atualizar status
-            order.MercadoPagoPaymentStatus = status;
-            await _orderRepository.UpdateStatusAsync(order.Id, OrderStatus.Cancelado);
+            await _orderRepository.UpdatePaymentInfoAsync(order.Id, paymentStatus: status);
 
-            // 2. Devolver estoque (se já tinha sido diminuído)
-            if (order.Status == OrderStatus.Pago || order.Status == OrderStatus.Enviado)
+            // Pedido já pago: o estoque tinha sido baixado, então devolvemos.
+            // A troca de status é atômica, então um reembolso duplicado não devolve estoque duas vezes.
+            if (await _orderRepository.TryUpdateStatusAsync(order.Id, OrderStatus.Cancelado, PaidStatuses))
             {
                 foreach (var item in order.OrderItems)
                 {
-                    if (item.ProductVariantId.HasValue)
-                    {
-                        var variant = await _productRepository.GetVariantByIdAsync(item.ProductVariantId.Value);
-                        if (variant != null)
-                        {
-                            variant.Stock += item.Quantity;
-                            variant.UpdatedAt = DateTime.UtcNow;
-                            await _productRepository.UpdateVariantAsync(variant);
-
-                            _logger.LogInformation($"🔄 Estoque devolvido por reembolso - Produto {item.ProductName} tamanho {variant.Size}: Stock={variant.Stock}");
-                        }
-                    }
-                    else
-                    {
-                        var product = await _productRepository.GetByIdAsync(item.ProductId);
-
-                        if (product != null)
-                        {
-                            product.Stock += item.Quantity; // Devolve ao estoque
-                            product.UpdatedAt = DateTime.UtcNow;
-
-                            await _productRepository.UpdateAsync(product);
-
-                            _logger.LogInformation($"🔄 Estoque devolvido por reembolso - Produto {product.Name}: Stock={product.Stock}");
-                        }
-                    }
+                    await _productRepository.IncreaseStockAsync(item.ProductId, item.ProductVariantId, item.Quantity);
+                    _logger.LogInformation("🔄 Estoque devolvido por reembolso - {Product} {Size}: +{Qty}",
+                        item.ProductName, item.Size, item.Quantity);
                 }
+                return;
             }
 
-            _logger.LogInformation($"💰 Pedido {order.Id} reembolsado e estoque devolvido");
+            // Pedido ainda pendente: só libera a reserva.
+            if (await _orderRepository.TryUpdateStatusAsync(order.Id, OrderStatus.Cancelado, OrderStatus.Pendente))
+            {
+                await _stockReservationRepository.ReleaseOrderReservationsAsync(order.Id);
+            }
         }
 
-        // Método auxiliar para buscar detalhes do pagamento
+        // ============================================
+        // ASSINATURA (x-signature)
+        // https://www.mercadopago.com.br/developers/pt/docs/your-integrations/notifications/webhooks
+        // ============================================
+        private bool IsValidWebhookSignature(string bodyDataId, out string problem)
+        {
+            problem = string.Empty;
+
+            var secret = _configuration["MercadoPago:WebhookSecret"];
+            var shouldValidate = bool.TryParse(_configuration["MercadoPago:ValidateWebhookSignature"], out var validateFromConfig)
+                ? validateFromConfig
+                : !string.IsNullOrWhiteSpace(secret);
+
+            if (!shouldValidate)
+                return true;
+
+            if (string.IsNullOrWhiteSpace(secret))
+            {
+                problem = "MercadoPago:WebhookSecret não configurado";
+                return false;
+            }
+
+            if (!Request.Headers.TryGetValue("x-signature", out var signatureHeaderValues) ||
+                string.IsNullOrWhiteSpace(signatureHeaderValues.ToString()))
+            {
+                problem = "header x-signature ausente";
+                return false;
+            }
+
+            // x-request-id pode não vir; nesse caso o trecho "request-id" sai do manifesto.
+            Request.Headers.TryGetValue("x-request-id", out var requestIdHeaderValues);
+            var requestId = requestIdHeaderValues.ToString();
+
+            var signatureHeader = signatureHeaderValues.ToString();
+            var ts = GetSignaturePart(signatureHeader, "ts");
+            var receivedV1 = GetSignaturePart(signatureHeader, "v1");
+
+            if (string.IsNullOrWhiteSpace(ts) || string.IsNullOrWhiteSpace(receivedV1))
+            {
+                problem = "x-signature sem ts/v1";
+                return false;
+            }
+
+            // O MP assina o "data.id" da QUERY STRING (em minúsculas, se alfanumérico).
+            var dataId = Request.Query.TryGetValue("data.id", out var queryDataId) && !string.IsNullOrWhiteSpace(queryDataId)
+                ? queryDataId.ToString()
+                : bodyDataId;
+            dataId = dataId.ToLowerInvariant();
+
+            var manifest = new StringBuilder();
+            manifest.Append($"id:{dataId};");
+            if (!string.IsNullOrWhiteSpace(requestId)) manifest.Append($"request-id:{requestId};");
+            manifest.Append($"ts:{ts};");
+
+            using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secret));
+            var expectedV1 = Convert.ToHexString(hmac.ComputeHash(Encoding.UTF8.GetBytes(manifest.ToString()))).ToLowerInvariant();
+
+            var valid = CryptographicOperations.FixedTimeEquals(
+                Encoding.UTF8.GetBytes(expectedV1),
+                Encoding.UTF8.GetBytes(receivedV1.ToLowerInvariant()));
+
+            if (!valid) problem = "HMAC não confere (confira o WebhookSecret do painel do MP)";
+            return valid;
+        }
+
+        private static string? GetSignaturePart(string signatureHeader, string key)
+        {
+            foreach (var part in signatureHeader.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
+            {
+                var index = part.IndexOf('=');
+                if (index <= 0) continue;
+
+                if (string.Equals(part[..index].Trim(), key, StringComparison.OrdinalIgnoreCase))
+                    return part[(index + 1)..].Trim();
+            }
+
+            return null;
+        }
+
+        // Fallback para buscar o external_reference direto na API do Mercado Pago.
         private async Task<JsonElement?> GetPaymentDetailsAsync(string paymentId)
         {
             try
             {
-                var request = new HttpRequestMessage(HttpMethod.Get,
-                    $"https://api.mercadopago.com/v1/payments/{paymentId}");
-
-                var accessToken = _configuration["MercadoPago:AccessToken"];
-                request.Headers.Add("Authorization", $"Bearer {accessToken}");
+                var request = new HttpRequestMessage(HttpMethod.Get, $"https://api.mercadopago.com/v1/payments/{paymentId}");
+                request.Headers.Add("Authorization", $"Bearer {_configuration["MercadoPago:AccessToken"]}");
 
                 using var httpClient = new HttpClient();
                 var response = await httpClient.SendAsync(request);
@@ -400,7 +360,7 @@ namespace Olimpo.ProductAPI.Controllers
             }
             catch (Exception ex)
             {
-                _logger.LogError($"Erro ao buscar detalhes do pagamento: {ex.Message}");
+                _logger.LogError(ex, "Erro ao buscar detalhes do pagamento {PaymentId}", paymentId);
                 return null;
             }
         }

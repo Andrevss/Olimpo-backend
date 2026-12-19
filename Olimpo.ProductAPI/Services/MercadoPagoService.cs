@@ -25,7 +25,7 @@ namespace Olimpo.ProductAPI.Services
             _useSandbox = bool.TryParse(_configuration["MercadoPago:UseSandbox"], out var useSandbox) && useSandbox;
         }
 
-        public async Task<string> CreatePreferenceAsync(Order order)
+        public async Task<MercadoPagoPreference> CreatePreferenceAsync(Order order, DateTime expiresAtUtc)
         {
             try
             {
@@ -44,6 +44,10 @@ namespace Olimpo.ProductAPI.Services
                 {
                     throw new Exception("Pedido sem itens válidos para criar preferência (quantity > 0, unit_price > 0 e title obrigatório).");
                 }
+
+                // Formato aceito pelo Mercado Pago: 2026-12-17T15:30:00.000+00:00
+                var nowIso = FormatDate(DateTime.UtcNow);
+                var expiresIso = FormatDate(expiresAtUtc);
 
                 // Criar objeto de preferência
                 var preference = new
@@ -67,9 +71,14 @@ namespace Olimpo.ProductAPI.Services
                     notification_url = $"{_configuration["AppUrl"]}/api/webhooks/mercadopago",
                     external_reference = order.Id.ToString(),
                     statement_descriptor = "OLIMPO",
+                    // O link de pagamento expira junto com a reserva de estoque.
+                    // Antes era 7 dias, enquanto a reserva durava 30 min: um Pix pago
+                    // depois disso chegava para um pedido já cancelado e sem reserva.
                     expires = true,
-                    expiration_date_from = DateTime.UtcNow.ToString("o"),
-                    expiration_date_to = DateTime.UtcNow.AddDays(7).ToString("o")
+                    expiration_date_from = nowIso,
+                    expiration_date_to = expiresIso,
+                    // Prazo para pagamentos "offline" (Pix/boleto) gerados a partir do link.
+                    date_of_expiration = expiresIso
                 };
 
                 // Serializar para JSON
@@ -104,13 +113,21 @@ namespace Olimpo.ProductAPI.Services
                     throw new Exception($"Campo '{pointProperty}' não encontrado na resposta do Mercado Pago: {responseContent}");
                 }
 
-                return checkoutUrlProperty.GetString()!;
+                return new MercadoPagoPreference
+                {
+                    Id = result.TryGetProperty("id", out var idProperty) ? idProperty.GetString() ?? string.Empty : string.Empty,
+                    CheckoutUrl = checkoutUrlProperty.GetString()!
+                };
             }
             catch (Exception ex)
             {
                 throw new Exception($"Erro ao criar preferência no Mercado Pago: {ex.Message}", ex);
             }
         }
+
+        private static string FormatDate(DateTime utc)
+            => new DateTimeOffset(DateTime.SpecifyKind(utc, DateTimeKind.Utc))
+                .ToString("yyyy-MM-dd'T'HH:mm:ss.fffzzz", System.Globalization.CultureInfo.InvariantCulture);
 
         public async Task<MercadoPagoPaymentInfo> GetPaymentInfoAsync(string paymentId)
         {

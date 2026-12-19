@@ -1,14 +1,17 @@
 using AutoMapper;
+using FluentValidation;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.EntityFrameworkCore;
 using Olimpo.ProductAPI.Model.Context;
+using Olimpo.ProductAPI.Model.DTOs;
 using Olimpo.ProductAPI.Repository;
 using Olimpo.ProductAPI.Services;
+using Olimpo.ProductAPI.Validators;
 
 var builder = WebApplication.CreateBuilder(args);
 
 // ============================================
-// CONFIGURA��O DE SERVI�OS
+// CONFIGURAÇÃO DE SERVIÇOS
 // ============================================
 
 builder.Services.AddControllers();
@@ -24,10 +27,16 @@ builder.Services.AddCors(options =>
 {
     options.AddPolicy("AllowReactApp", policy =>
     {
-        policy.WithOrigins(
-                "http://localhost:3000",
-                "http://localhost:5173",
-                "https://olimpo081.vercel.app")
+        // Origens extras podem vir de configuração: Cors:AllowedOrigins = "https://a.com,https://b.com"
+        var extraOrigins = (builder.Configuration["Cors:AllowedOrigins"] ?? string.Empty)
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+        policy.WithOrigins(new[]
+                {
+                    "http://localhost:3000",
+                    "http://localhost:5173",
+                    "https://olimpo081.vercel.app"
+                }.Concat(extraOrigins).ToArray())
               .AllowAnyHeader()
               .AllowAnyMethod()
               .AllowCredentials();
@@ -36,8 +45,15 @@ builder.Services.AddCors(options =>
 
 // Database
 var connectionString = builder.Configuration.GetConnectionString("MySQLConnectionString");
+// Database:ServerVersion (ex.: "8.0.11-mysql") evita o AutoDetect, que abre uma conexão
+// no startup e pode identificar errado bancos "compatíveis com MySQL" como o TiDB.
+var serverVersionSetting = builder.Configuration["Database:ServerVersion"];
+var serverVersion = string.IsNullOrWhiteSpace(serverVersionSetting)
+    ? ServerVersion.AutoDetect(connectionString)
+    : ServerVersion.Parse(serverVersionSetting);
+
 builder.Services.AddDbContext<MySQLContext>(options =>
-    options.UseMySql(connectionString, ServerVersion.AutoDetect(connectionString))
+    options.UseMySql(connectionString, serverVersion)
 );
 
 // AutoMapper
@@ -57,6 +73,10 @@ builder.Services.AddScoped<ICategoryRepository, CategoryRepository>();
 builder.Services.AddScoped<IOrderRepository, OrderRepository>();
 builder.Services.AddScoped<IEmailService, SmtpEmailService>();
 builder.Services.AddHttpClient<IMercadoPagoService, MercadoPagoService>();
+
+// Validadores (FluentValidation) — antes existiam mas nunca eram usados
+builder.Services.AddScoped<IValidator<CreateOrderDTO>, CreateOrderValidator>();
+builder.Services.AddScoped<IValidator<UpdateOrderStatusDTO>, UpdateOrderStatusValidator>();
 
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddHostedService<StockReservationCleanupService>();
@@ -92,6 +112,9 @@ app.UseRouting();
 app.UseCors("AllowReactApp");
 app.UseAuthorization();
 app.MapControllers();
+
+// Endpoint leve para monitoramento / manter o serviço acordado
+app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
 
 app.Run();
 

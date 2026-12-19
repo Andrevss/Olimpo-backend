@@ -7,6 +7,7 @@
         public string Description { get; set; } = string.Empty;
         public decimal Price { get; set; }
         public int Stock { get; set; }
+        public int AvailableStock { get; set; } // Stock - ReservedStock (produtos sem variação)
         public string ImageUrl { get; set; } = string.Empty;
         public bool IsActive { get; set; }
         public long CategoryId { get; set; }

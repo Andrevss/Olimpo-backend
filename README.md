@@ -1,12 +1,12 @@
 # Olimpo Backend (`APIOlimpo`)
 
 API em `.NET 8` para e-commerce com:
-- catálogo de produtos e categorias
-- criação de pedidos
-- integração com Mercado Pago
-- webhook para atualização de status de pagamento
-- reserva/liberação automática de estoque
-- envio de e-mail de confirmação
+- catÃ¡logo de produtos e categorias
+- criaÃ§Ã£o de pedidos
+- integraÃ§Ã£o com Mercado Pago
+- webhook para atualizaÃ§Ã£o de status de pagamento
+- reserva/liberaÃ§Ã£o automÃ¡tica de estoque
+- envio de e-mail de confirmaÃ§Ã£o
 
 ## Estrutura
 
@@ -21,38 +21,64 @@ API em `.NET 8` para e-commerce com:
 - `Swagger`
 - `Mercado Pago API`
 
-## Pré-requisitos
+## PrÃ©-requisitos
 
 - `.NET SDK 8`
 - MySQL
 
-## Configuração local
+## ConfiguraÃ§Ã£o local
 
-1. Copie os exemplos de configuração:
+1. Copie os exemplos de configuraÃ§Ã£o:
    - `Olimpo.ProductAPI/appsettings.Example.json` -> `Olimpo.ProductAPI/appsettings.json`
    - `Olimpo.ProductAPI/appsettings.Development.Example.json` -> `Olimpo.ProductAPI/appsettings.Development.json`
 2. Preencha credenciais locais (DB, Mercado Pago e SMTP).
 3. Aplique migrations no banco.
 4. Execute a API.
 
+## Banco e catÃ¡logo
+
+1. Aplique as migrations: `dotnet ef database update --project Olimpo.ProductAPI`
+2. Rode `database/seed.sql` (ajuste antes as quantidades por tamanho).
+   Os IDs dos produtos precisam ser os mesmos de `frontend/src/data/products.js`.
+3. Para bancos compatÃ­veis com MySQL (ex.: TiDB), defina `Database:ServerVersion` (ex.: `8.0.11-mysql`).
+
+## ConfiguraÃ§Ãµes importantes
+
+| Chave | Para quÃª |
+|---|---|
+| `AppUrl` | URL **pÃºblica** da API (o Mercado Pago chama `AppUrl/api/webhooks/mercadopago`) |
+| `MercadoPago:SuccessUrl/FailureUrl/PendingUrl` | PÃ¡ginas do front. Precisam ser pÃºblicas (nÃ£o use `localhost`) |
+| `MercadoPago:WebhookSecret` | Assinatura secreta do painel do MP (Suas integraÃ§Ãµes > Webhooks) |
+| `Checkout:ReservationMinutes` | Tempo de reserva do estoque **e** de validade do link de pagamento (padrÃ£o 30) |
+| `Admin:ApiKey` | Chave do header `X-Admin-Key` para rotas administrativas |
+| `Cors:AllowedOrigins` | Origens extras do front, separadas por vÃ­rgula |
+
+No Render, use variÃ¡veis de ambiente com `__` no lugar de `:` (ex.: `MercadoPago__AccessToken`).
+
+## Rotas administrativas
+
+Exigem o header `X-Admin-Key`:
+`GET /api/orders`, `GET /api/orders/{id}`, `PUT /api/orders/{id}/status`,
+`POST/PUT/DELETE /api/products` e `POST/PUT/DELETE /api/categories`.
+
 ## Ambiente Mercado Pago
 
-- Produção:
+- ProduÃ§Ã£o:
   - `MercadoPago:UseSandbox = false`
-  - token de produção (`APP_USR-...`)
+  - token de produÃ§Ã£o (`APP_USR-...`)
 - Desenvolvimento/Teste:
   - `MercadoPago:UseSandbox = true`
   - token de teste (`TEST-...`)
 
-## Segurança de configuração
+## SeguranÃ§a de configuraÃ§Ã£o
 
-Arquivos com segredos **não devem ser versionados**:
+Arquivos com segredos **nÃ£o devem ser versionados**:
 - `Olimpo.ProductAPI/appsettings.json`
 - `Olimpo.ProductAPI/appsettings.Development.json`
 
-Use variáveis de ambiente, `User Secrets` ou secrets do provedor de hospedagem.
+Use variÃ¡veis de ambiente, `User Secrets` ou secrets do provedor de hospedagem.
 
-## Comandos úteis
+## Comandos Ãºteis
 
 - Build:
   - `dotnet build APIOlimpo.sln`
@@ -63,13 +89,20 @@ Use variáveis de ambiente, `User Secrets` ou secrets do provedor de hospedagem.
 
 ## Fluxo de checkout
 
-1. Front envia `POST /api/orders`.
-2. API cria pedido, reserva estoque e gera preferência no Mercado Pago.
-3. API retorna `paymentUrl`.
-4. Front redireciona usuário para `paymentUrl`.
-5. Mercado Pago chama `POST /api/webhooks/mercadopago`.
-6. API atualiza status do pedido e estoque.
+1. Front envia `POST /api/orders` (itens com `productId`, `size`, `quantity`).
+2. API valida, **reserva o estoque de forma atÃ´mica** (UPDATE condicional) e cria o pedido numa transaÃ§Ã£o.
+   Sem estoque: `409 Conflict`.
+3. API cria a preferÃªncia no Mercado Pago, com validade igual Ã  da reserva, e retorna `paymentUrl`.
+4. Front redireciona o usuÃ¡rio para `paymentUrl`.
+5. Mercado Pago chama `POST /api/webhooks/mercadopago`. A API consulta o pagamento na API do MP e:
+   - `approved` â†’ pedido `Pago` (troca atÃ´mica, idempotente), reserva confirmada e estoque baixado, e-mail enviado;
+   - `rejected`/`cancelled` â†’ sÃ³ registra; a reserva continua para o cliente tentar de novo;
+   - `refunded`/`charged_back` â†’ pedido `Cancelado` e estoque devolvido (uma Ãºnica vez).
+6. `StockReservationCleanupService` (a cada 1 min) libera reservas vencidas e cancela pedidos pendentes.
+
+> No plano gratuito do Render o serviÃ§o "dorme" apÃ³s 15 min sem trÃ¡fego. Isso atrasa o webhook
+> (o MP reenvia) e pausa a limpeza de reservas. Use `GET /health` num monitor externo ou um plano pago.
 
 ## Status do projeto
 
-Projeto em fase final de integração com frontend e validação de deploy.
+Projeto em fase final de integraÃ§Ã£o com frontend e validaÃ§Ã£o de deploy.

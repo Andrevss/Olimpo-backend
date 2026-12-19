@@ -48,6 +48,9 @@
         public string Estado { get; set; } = string.Empty;
         public string Complemento { get; set; } = string.Empty;
 
+        // true = retirada no ponto físico (endereço não é obrigatório)
+        public bool Retirada { get; set; }
+
         // Itens do Pedido
         public List<CreateOrderItemDTO> Items { get; set; } = new();
     }

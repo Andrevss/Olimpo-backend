@@ -1,5 +1,6 @@
 ﻿using AutoMapper;
 using Microsoft.AspNetCore.Mvc;
+using Olimpo.ProductAPI.Filters;
 using Olimpo.ProductAPI.Model.DTOs;
 using Olimpo.ProductAPI.Repository;
 
@@ -41,6 +42,7 @@ namespace Olimpo.ProductAPI.Controllers
         }
 
         [HttpPost]
+        [AdminApiKey]
         [ProducesResponseType(StatusCodes.Status201Created)]
         public async Task<ActionResult<CategoryDTO>> Create([FromBody] CreateCategoryDTO categoryCreateDto)
         {
@@ -51,6 +53,7 @@ namespace Olimpo.ProductAPI.Controllers
         }
 
         [HttpPut("{id}")]
+        [AdminApiKey]
         [ProducesResponseType(StatusCodes.Status200OK)]
         [ProducesResponseType(StatusCodes.Status404NotFound)]
         public async Task<ActionResult<CategoryDTO>> Update(long id, [FromBody] UpdateCategoryDTO categoryUpdateDto)
@@ -67,6 +70,7 @@ namespace Olimpo.ProductAPI.Controllers
         }
 
         [HttpDelete("{id}")]
+        [AdminApiKey]
         [ProducesResponseType(StatusCodes.Status204NoContent)]
         [ProducesResponseType(StatusCodes.Status404NotFound)]
         public async Task<IActionResult> Delete(long id)
@@ -76,6 +80,7 @@ namespace Olimpo.ProductAPI.Controllers
             if(deleted == null)
                 return NotFound(new { message = "Categoria não encontrada" });
 
+            await _repository.DeleteAsync(deleted); // soft delete (IsActive = false)
             return NoContent();
         }
     }

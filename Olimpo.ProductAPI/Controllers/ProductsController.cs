@@ -1,5 +1,6 @@
 ﻿using AutoMapper;
 using Microsoft.AspNetCore.Mvc;
+using Olimpo.ProductAPI.Filters;
 using Olimpo.ProductAPI.Model.DTOs;
 using Olimpo.ProductAPI.Model.Entities;
 using Olimpo.ProductAPI.Repository;
@@ -55,6 +56,7 @@ namespace Olimpo.ProductAPI.Controllers
         }
 
         [HttpPost]
+        [AdminApiKey]
         [ProducesResponseType(StatusCodes.Status201Created)]
         [ProducesResponseType(StatusCodes.Status400BadRequest)]
         public async Task<ActionResult<ProductDTO>> Create([FromBody] CreateProductDTO productCreateDto)
@@ -69,8 +71,8 @@ namespace Olimpo.ProductAPI.Controllers
             if (productCreateDto.Variants.Any())
             {
                 product.Variants = _mapper.Map<List<ProductVariant>>(productCreateDto.Variants);
+                foreach (var v in product.Variants) v.Size = v.Size.Trim().ToUpperInvariant();
                 product.Stock = product.Variants.Sum(v => v.Stock);
-                product.ReservedStock = product.Variants.Sum(v => v.ReservedStock);
             }
 
             var createdProduct = await _repository.CreateAsync(product);
@@ -79,15 +81,21 @@ namespace Olimpo.ProductAPI.Controllers
         }
 
         [HttpPut("{id}")]
+        [AdminApiKey]
         [ProducesResponseType(StatusCodes.Status200OK)]
-        [ProducesResponseType(StatusCodes.Status204NoContent)]
+        [ProducesResponseType(StatusCodes.Status404NotFound)]
         [ProducesResponseType(StatusCodes.Status400BadRequest)]
         public async Task<ActionResult<ProductDTO>> Update(long id, [FromBody] CreateProductDTO productUpdateDto)
         {
             var existingProduct = await _repository.GetByIdAsync(id);
             if (existingProduct == null)
             {
-                return NoContent();
+                return NotFound(new { message = "Produto não encontrado" });
+            }
+
+            if (!await _categoryRepository.ExistsAsync(productUpdateDto.CategoryId))
+            {
+                return BadRequest(new { message = "Categoria inválida" });
             }
             existingProduct.Name = productUpdateDto.Name;
             existingProduct.Description = productUpdateDto.Description;
@@ -98,21 +106,41 @@ namespace Olimpo.ProductAPI.Controllers
 
             if (productUpdateDto.Variants.Any())
             {
-                existingProduct.Variants.Clear();
-                foreach (var variantDto in productUpdateDto.Variants)
+                // Atualiza as variações NO LUGAR. Antes era Variants.Clear() + recriar, o que:
+                //  - tentava apagar variações referenciadas por order_items/stock_reservations (erro de FK);
+                //  - zerava o ReservedStock de pedidos em andamento.
+                var incoming = productUpdateDto.Variants
+                    .GroupBy(v => v.Size.Trim().ToUpperInvariant())
+                    .ToDictionary(g => g.Key, g => g.Last().Stock);
+
+                foreach (var variant in existingProduct.Variants)
                 {
-                    existingProduct.Variants.Add(_mapper.Map<ProductVariant>(variantDto));
+                    var key = variant.Size.Trim().ToUpperInvariant();
+                    // Tamanho que saiu da lista: não apaga (histórico de pedidos), só zera o estoque.
+                    variant.Stock = incoming.TryGetValue(key, out var stock) ? stock : 0;
+                    variant.UpdatedAt = DateTime.UtcNow;
+                    incoming.Remove(key);
+                }
+
+                foreach (var (size, stock) in incoming)
+                {
+                    existingProduct.Variants.Add(new ProductVariant { Size = size, Stock = stock });
                 }
 
                 existingProduct.Stock = existingProduct.Variants.Sum(v => v.Stock);
-                existingProduct.ReservedStock = existingProduct.Variants.Sum(v => v.ReservedStock);
+            }
+
+            if (existingProduct.Variants.Any(v => v.Stock < v.ReservedStock) || existingProduct.Stock < existingProduct.ReservedStock)
+            {
+                return BadRequest(new { message = "O estoque não pode ficar menor que a quantidade reservada em pedidos pendentes" });
             }
 
             await _repository.UpdateAsync(existingProduct);
-            return Ok();
+            return Ok(_mapper.Map<ProductDTO>(existingProduct));
         }
 
         [HttpDelete("{id}")]
+        [AdminApiKey]
         [ProducesResponseType(StatusCodes.Status204NoContent)]
         [ProducesResponseType(StatusCodes.Status404NotFound)]
         public async Task<ActionResult> Delete(long id)

@@ -20,72 +20,126 @@ namespace Olimpo.ProductAPI.Repository
             return reservation;
         }
 
+        public async Task CreateRangeAsync(IEnumerable<StockReservation> reservations)
+        {
+            _context.StockReservation.AddRange(reservations);
+            await _context.SaveChangesAsync();
+        }
+
         public async Task<IEnumerable<StockReservation>> GetByOrderIdAsync(long orderId)
         {
             return await _context.StockReservation
-                .Include(sr => sr.Product)
-                .Include(sr => sr.ProductVariant)
+                .AsNoTracking()
                 .Where(sr => sr.OrderId == orderId && !sr.IsReleased)
                 .ToListAsync();
         }
 
         public async Task<IEnumerable<StockReservation>> GetExpiredReservationsAsync()
         {
+            var now = DateTime.UtcNow;
             return await _context.StockReservation
-                .Include(sr => sr.Product)
-                .Include(sr => sr.ProductVariant)
-                .Include(sr => sr.Order)
-                .Where(sr => !sr.IsReleased && sr.ExpireAt < DateTime.UtcNow)
+                .AsNoTracking()
+                .Where(sr => !sr.IsReleased && sr.ExpireAt < now)
                 .ToListAsync();
         }
 
-        public async Task ReleaseReservationAsync(long reservationId)
+        public Task<bool> ReleaseReservationAsync(long reservationId)
+            => CloseReservationAsync(reservationId, decreasePhysicalStock: false);
+
+        public Task<bool> ConfirmReservationAsync(long reservationId)
+            => CloseReservationAsync(reservationId, decreasePhysicalStock: true);
+
+        public async Task<int> ReleaseOrderReservationsAsync(long orderId)
         {
-            var reservation = await _context.StockReservation
-                .Include(sr => sr.Product)
-                .Include(sr => sr.ProductVariant)
-                .FirstOrDefaultAsync(sr => sr.Id == reservationId);
+            var ids = await _context.StockReservation
+                .Where(sr => sr.OrderId == orderId && !sr.IsReleased)
+                .Select(sr => sr.Id)
+                .ToListAsync();
 
-            if (reservation != null && !reservation.IsReleased)
+            var released = 0;
+            foreach (var id in ids)
             {
-                reservation.IsReleased = true;
-
-                if (reservation.ProductVariant != null)
-                {
-                    reservation.ProductVariant.ReservedStock -= reservation.Quantity;
-                    reservation.ProductVariant.UpdatedAt = DateTime.UtcNow;
-                }
-                else
-                {
-                    reservation.Product.ReservedStock -= reservation.Quantity;
-                    reservation.Product.UpdatedAt = DateTime.UtcNow;
-                }
-
-                await _context.SaveChangesAsync();
+                if (await ReleaseReservationAsync(id)) released++;
             }
+            return released;
         }
 
-        public async Task ReleaseOrderReservationsAsync(long orderId)
+        /// <summary>
+        /// Fecha a reserva de forma atômica:
+        /// 1) marca IsReleased = true SOMENTE se ainda estava aberta (UPDATE ... WHERE IsReleased = 0);
+        /// 2) só quem conseguiu fechar (1 linha afetada) mexe no estoque.
+        /// Assim, webhooks duplicados ou o job de limpeza rodando ao mesmo tempo
+        /// nunca descontam/devolvem estoque duas vezes.
+        /// </summary>
+        private async Task<bool> CloseReservationAsync(long reservationId, bool decreasePhysicalStock)
         {
-            var reservations = await GetByOrderIdAsync(orderId);
+            var ownsTransaction = _context.Database.CurrentTransaction == null;
+            var transaction = ownsTransaction ? await _context.Database.BeginTransactionAsync() : null;
 
-            foreach (var reservation in reservations)
+            try
             {
-                reservation.IsReleased = true;
+                var now = DateTime.UtcNow;
 
-                if (reservation.ProductVariant != null)
+                var closed = await _context.StockReservation
+                    .Where(sr => sr.Id == reservationId && !sr.IsReleased)
+                    .ExecuteUpdateAsync(s => s
+                        .SetProperty(sr => sr.IsReleased, true)
+                        .SetProperty(sr => sr.UpdatedAt, now));
+
+                if (closed == 0)
                 {
-                    reservation.ProductVariant.ReservedStock -= reservation.Quantity;
-                    reservation.ProductVariant.UpdatedAt = DateTime.UtcNow;
+                    if (transaction != null) await transaction.RollbackAsync();
+                    return false;
+                }
+
+                var reservation = await _context.StockReservation
+                    .AsNoTracking()
+                    .FirstAsync(sr => sr.Id == reservationId);
+
+                var qty = reservation.Quantity;
+                var stockDelta = decreasePhysicalStock ? qty : 0;
+
+                if (reservation.ProductVariantId.HasValue)
+                {
+                    await _context.ProductVariants
+                        .Where(v => v.Id == reservation.ProductVariantId.Value)
+                        .ExecuteUpdateAsync(s => s
+                            .SetProperty(v => v.ReservedStock, v => v.ReservedStock - qty)
+                            .SetProperty(v => v.Stock, v => v.Stock - stockDelta)
+                            .SetProperty(v => v.UpdatedAt, now));
+
+                    // O total do produto acompanha as variações (só o estoque físico).
+                    if (decreasePhysicalStock)
+                    {
+                        await _context.Products
+                            .Where(p => p.Id == reservation.ProductId)
+                            .ExecuteUpdateAsync(s => s
+                                .SetProperty(p => p.Stock, p => p.Stock - qty)
+                                .SetProperty(p => p.UpdatedAt, now));
+                    }
                 }
                 else
                 {
-                    reservation.Product.ReservedStock -= reservation.Quantity;
-                    reservation.Product.UpdatedAt = DateTime.UtcNow;
+                    await _context.Products
+                        .Where(p => p.Id == reservation.ProductId)
+                        .ExecuteUpdateAsync(s => s
+                            .SetProperty(p => p.ReservedStock, p => p.ReservedStock - qty)
+                            .SetProperty(p => p.Stock, p => p.Stock - stockDelta)
+                            .SetProperty(p => p.UpdatedAt, now));
                 }
-            }
 
-            await _context.SaveChangesAsync();
+                if (transaction != null) await transaction.CommitAsync();
+                return true;
+            }
+            catch
+            {
+                if (transaction != null) await transaction.RollbackAsync();
+                throw;
+            }
+            finally
+            {
+                if (transaction != null) await transaction.DisposeAsync();
+            }
         }
     }
 }

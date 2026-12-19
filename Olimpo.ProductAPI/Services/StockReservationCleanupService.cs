@@ -31,8 +31,8 @@ namespace Olimpo.ProductAPI.Services
                     _logger.LogError($"Erro ao limpar reservas: {ex.Message}");
                 }
 
-                // Executar a cada 5 minutos
-                await Task.Delay(TimeSpan.FromMinutes(5), stoppingToken);
+                // Executar a cada 1 minuto
+                await Task.Delay(TimeSpan.FromMinutes(1), stoppingToken);
             }
         }
 
@@ -42,27 +42,27 @@ namespace Olimpo.ProductAPI.Services
             var reservationRepository = scope.ServiceProvider.GetRequiredService<IStockReservationRepository>();
             var orderRepository = scope.ServiceProvider.GetRequiredService<IOrderRepository>();
 
-            var expiredReservations = await reservationRepository.GetExpiredReservationsAsync();
+            var expiredReservations = (await reservationRepository.GetExpiredReservationsAsync()).ToList();
+            var released = 0;
 
             foreach (var reservation in expiredReservations)
             {
-                _logger.LogInformation($"Liberando reserva expirada: Order {reservation.OrderId}, Product {reservation.ProductId}");
+                // Atômico: se o webhook confirmou essa reserva no mesmo instante, isto retorna false.
+                if (!await reservationRepository.ReleaseReservationAsync(reservation.Id))
+                    continue;
 
-                // Liberar reserva
-                await reservationRepository.ReleaseReservationAsync(reservation.Id);
+                released++;
+                _logger.LogInformation("Reserva expirada liberada: Order {OrderId}, Product {ProductId}, Variant {VariantId}",
+                    reservation.OrderId, reservation.ProductId, reservation.ProductVariantId);
 
-                // Cancelar pedido se ainda estiver pendente
-                var order = await orderRepository.GetByIdAsync(reservation.OrderId);
-                if (order != null && order.Status == OrderStatus.Pendente)
-                {
-                    await orderRepository.UpdateStatusAsync(order.Id, OrderStatus.Cancelado);
-                    _logger.LogInformation($"Pedido {order.Id} cancelado por expiração");
-                }
+                // Só cancela se ainda estiver Pendente (nunca sobrescreve um Pago que acabou de chegar).
+                if (await orderRepository.TryUpdateStatusAsync(reservation.OrderId, OrderStatus.Cancelado, OrderStatus.Pendente))
+                    _logger.LogInformation("Pedido {OrderId} cancelado por expiração", reservation.OrderId);
             }
 
-            if (expiredReservations.Any())
+            if (released > 0)
             {
-                _logger.LogInformation($"{expiredReservations.Count()} reservas expiradas liberadas");
+                _logger.LogInformation("{Count} reservas expiradas liberadas", released);
             }
         }
     }
