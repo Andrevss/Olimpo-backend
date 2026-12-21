@@ -66,7 +66,10 @@ namespace Olimpo.ProductAPI.Services
                         failure = $"{_failureUrl}?orderId={order.Id}",
                         pending = $"{_pendingUrl}?orderId={order.Id}"
                     },
-
+                    payment_methods = new
+                    {
+                        excluded_payment_types = new[] { new { id = "ticket" } }
+                    },
                     auto_return = "approved",
                     notification_url = $"{_configuration["AppUrl"]}/api/webhooks/mercadopago",
                     external_reference = order.Id.ToString(),
@@ -127,6 +130,7 @@ namespace Olimpo.ProductAPI.Services
 
         private static string FormatDate(DateTime utc)
             => new DateTimeOffset(DateTime.SpecifyKind(utc, DateTimeKind.Utc))
+                .ToOffset(TimeSpan.FromHours(-3))
                 .ToString("yyyy-MM-dd'T'HH:mm:ss.fffzzz", System.Globalization.CultureInfo.InvariantCulture);
 
         public async Task<MercadoPagoPaymentInfo> GetPaymentInfoAsync(string paymentId)
