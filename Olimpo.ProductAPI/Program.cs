@@ -73,6 +73,7 @@ builder.Services.AddScoped<ICategoryRepository, CategoryRepository>();
 builder.Services.AddScoped<IOrderRepository, OrderRepository>();
 builder.Services.AddScoped<IEmailService, SmtpEmailService>();
 builder.Services.AddHttpClient<IMercadoPagoService, MercadoPagoService>();
+builder.Services.AddHttpClient();
 
 // Validadores (FluentValidation) — antes existiam mas nunca eram usados
 builder.Services.AddScoped<IValidator<CreateOrderDTO>, CreateOrderValidator>();

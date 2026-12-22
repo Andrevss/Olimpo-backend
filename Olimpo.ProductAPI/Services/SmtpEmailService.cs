@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Mail;
 using System.Text;
+using System.Text.Json;
 using Olimpo.ProductAPI.Model.Entities;
 
 namespace Olimpo.ProductAPI.Services
@@ -9,34 +10,61 @@ namespace Olimpo.ProductAPI.Services
     {
         private readonly IConfiguration _configuration;
         private readonly ILogger<SmtpEmailService> _logger;
+        private readonly IHttpClientFactory _httpClientFactory;
 
-        public SmtpEmailService(IConfiguration configuration, ILogger<SmtpEmailService> logger)
+        public SmtpEmailService(IConfiguration configuration, ILogger<SmtpEmailService> logger, IHttpClientFactory httpClientFactory)
         {
             _configuration = configuration;
             _logger = logger;
+            _httpClientFactory = httpClientFactory;
         }
 
         public async Task SendOrderApprovedNotificationAsync(Order order)
         {
             var notificationTo = _configuration["EmailSettings:NotificationTo"];
-            var host = _configuration["EmailSettings:SmtpHost"];
             var senderEmail = _configuration["EmailSettings:SenderEmail"];
             var senderName = _configuration["EmailSettings:SenderName"];
-            var senderPassword = _configuration["EmailSettings:SenderPassword"];
+            senderName = string.IsNullOrWhiteSpace(senderName) ? "Olimpo" : senderName;
 
-            if (string.IsNullOrWhiteSpace(host) ||
-                string.IsNullOrWhiteSpace(senderEmail) ||
-                string.IsNullOrWhiteSpace(senderPassword))
+            if (string.IsNullOrWhiteSpace(senderEmail))
             {
-                _logger.LogWarning("Configuração de email incompleta. Email de notificação não enviado.");
+                _logger.LogWarning("EmailSettings:SenderEmail não configurado. Email de notificação não enviado.");
                 return;
             }
 
-            var portValue = _configuration["EmailSettings:SmtpPort"];
-            var sslValue = _configuration["EmailSettings:EnableSsl"];
+            var messages = new List<(string To, string Subject, string Body)>();
 
-            var smtpPort = int.TryParse(portValue, out var parsedPort) ? parsedPort : 587;
-            var enableSsl = bool.TryParse(sslValue, out var parsedSsl) ? parsedSsl : true;
+            // 1) Email administrativo
+            if (!string.IsNullOrWhiteSpace(notificationTo))
+                messages.Add((notificationTo, $"[OLIMPO] Pagamento aprovado - Pedido #{order.Id}", BuildAdminEmailBody(order)));
+
+            // 2) Email do cliente
+            if (!string.IsNullOrWhiteSpace(order.Email))
+                messages.Add((order.Email, $"Seu pedido #{order.Id} foi confirmado - OLIMPO", BuildCustomerEmailBody(order)));
+
+            // Brevo (API HTTP, porta 443) tem prioridade: o plano gratuito do Render
+            // bloqueia as portas SMTP 25, 465 e 587, então SMTP só funciona local ou em plano pago.
+            var brevoApiKey = _configuration["EmailSettings:BrevoApiKey"];
+            if (!string.IsNullOrWhiteSpace(brevoApiKey))
+            {
+                foreach (var (to, subject, body) in messages)
+                {
+                    await SendViaBrevoAsync(brevoApiKey, senderEmail, senderName, to, subject, body);
+                    _logger.LogInformation("Email enviado via Brevo para {EmailDestino}, pedido {OrderId}", to, order.Id);
+                }
+                return;
+            }
+
+            var host = _configuration["EmailSettings:SmtpHost"];
+            var senderPassword = _configuration["EmailSettings:SenderPassword"];
+            if (string.IsNullOrWhiteSpace(host) || string.IsNullOrWhiteSpace(senderPassword))
+            {
+                _logger.LogWarning("Configuração de email incompleta (nem BrevoApiKey nem SMTP). Email não enviado.");
+                return;
+            }
+
+            var smtpPort = int.TryParse(_configuration["EmailSettings:SmtpPort"], out var parsedPort) ? parsedPort : 587;
+            var enableSsl = !bool.TryParse(_configuration["EmailSettings:EnableSsl"], out var parsedSsl) || parsedSsl;
 
             using var smtpClient = new SmtpClient(host, smtpPort)
             {
@@ -44,36 +72,50 @@ namespace Olimpo.ProductAPI.Services
                 Credentials = new NetworkCredential(senderEmail, senderPassword)
             };
 
-            // 1) Email administrativo
-            if (!string.IsNullOrWhiteSpace(notificationTo))
+            foreach (var (to, subject, body) in messages)
             {
-                var adminSubject = $"[OLIMPO] Pagamento aprovado - Pedido #{order.Id}";
-                var adminBody = BuildAdminEmailBody(order);
-                await SendEmailAsync(smtpClient, senderEmail, senderName, notificationTo, adminSubject, adminBody);
-                _logger.LogInformation("Email administrativo enviado para {EmailDestino}, pedido {OrderId}", notificationTo, order.Id);
-            }
-
-            // 2) Email do cliente (mensagem clássica)
-            if (!string.IsNullOrWhiteSpace(order.Email))
-            {
-                var customerSubject = $"Seu pedido #{order.Id} foi confirmado - OLIMPO";
-                var customerBody = BuildCustomerEmailBody(order);
-                await SendEmailAsync(smtpClient, senderEmail, senderName, order.Email, customerSubject, customerBody);
-                _logger.LogInformation("Email de confirmação enviado para cliente {ClientEmail}, pedido {OrderId}", order.Email, order.Id);
+                await SendViaSmtpAsync(smtpClient, senderEmail, senderName, to, subject, body);
+                _logger.LogInformation("Email enviado via SMTP para {EmailDestino}, pedido {OrderId}", to, order.Id);
             }
         }
 
-        private static async Task SendEmailAsync(
+        private async Task SendViaBrevoAsync(string apiKey, string senderEmail, string senderName, string to, string subject, string body)
+        {
+            var payload = new
+            {
+                sender = new { name = senderName, email = senderEmail },
+                to = new[] { new { email = to } },
+                subject,
+                textContent = body
+            };
+
+            using var request = new HttpRequestMessage(HttpMethod.Post, "https://api.brevo.com/v3/smtp/email")
+            {
+                Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
+            };
+            request.Headers.Add("api-key", apiKey);
+            request.Headers.Add("accept", "application/json");
+
+            var client = _httpClientFactory.CreateClient();
+            using var response = await client.SendAsync(request);
+            if (!response.IsSuccessStatusCode)
+            {
+                var error = await response.Content.ReadAsStringAsync();
+                throw new InvalidOperationException($"Brevo respondeu {(int)response.StatusCode}: {error}");
+            }
+        }
+
+        private static async Task SendViaSmtpAsync(
             SmtpClient smtpClient,
             string senderEmail,
-            string? senderName,
+            string senderName,
             string to,
             string subject,
             string body)
         {
             using var message = new MailMessage
             {
-                From = new MailAddress(senderEmail, string.IsNullOrWhiteSpace(senderName) ? "Olimpo" : senderName),
+                From = new MailAddress(senderEmail, senderName),
                 Subject = subject,
                 Body = body,
                 IsBodyHtml = false
