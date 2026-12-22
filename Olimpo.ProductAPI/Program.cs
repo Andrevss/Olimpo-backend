@@ -135,8 +135,8 @@ app.UseCors("AllowReactApp");
 app.UseAuthorization();
 app.MapControllers();
 
-// Endpoint leve para monitoramento / manter o serviço acordado
-app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
+// Endpoint leve para monitoramento / manter o serviço acordado (GET e HEAD)
+app.MapMethods("/health", new[] { "GET", "HEAD" }, () => Results.Ok(new { status = "ok" }));
 
 app.Run();
 
