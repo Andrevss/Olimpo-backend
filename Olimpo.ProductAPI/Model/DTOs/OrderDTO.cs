@@ -13,6 +13,8 @@
         public string Cidade { get; set; } = string.Empty;
         public string Estado { get; set; } = string.Empty;
         public string Complemento { get; set; } = string.Empty;
+        public string? QuemRetira { get; set; }
+        public string? Observacoes { get; set; }
         public decimal TotalAmount { get; set; }
         public string Status { get; set; } = string.Empty;
         public DateTime CreatedAt { get; set; }
@@ -50,6 +52,12 @@
 
         // true = retirada no ponto físico (endereço não é obrigatório)
         public bool Retirada { get; set; }
+
+        // Só na retirada: "cliente" ou "entregador" (Uber/99 Flash chamado pelo cliente)
+        public string? QuemRetira { get; set; }
+
+        // Opcional, até 300 caracteres
+        public string? Observacoes { get; set; }
 
         // Itens do Pedido
         public List<CreateOrderItemDTO> Items { get; set; } = new();

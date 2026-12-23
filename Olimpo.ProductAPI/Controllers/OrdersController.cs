@@ -90,6 +90,12 @@ namespace Olimpo.ProductAPI.Controllers
                 orderDto.Cep = orderDto.Rua = orderDto.Numero = orderDto.Bairro =
                     orderDto.Cidade = orderDto.Estado = orderDto.Complemento = string.Empty;
             }
+            else
+            {
+                orderDto.QuemRetira = null; // só faz sentido na retirada
+            }
+
+            orderDto.Observacoes = string.IsNullOrWhiteSpace(orderDto.Observacoes) ? null : orderDto.Observacoes.Trim();
 
             var reservationMinutes = GetReservationMinutes();
             var expiresAt = DateTime.UtcNow.AddMinutes(reservationMinutes);

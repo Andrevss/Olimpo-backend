@@ -52,6 +52,18 @@ namespace Olimpo.ProductAPI.Validators
             RuleFor(order => order.Complemento)
                 .MaximumLength(250).WithMessage("O complemento deve ter no máximo 250 caracteres.");
 
+            // Na retirada, o cliente precisa dizer quem vai buscar
+            When(order => order.Retirada, () =>
+            {
+                RuleFor(order => order.QuemRetira)
+                    .NotEmpty().WithMessage("Informe quem vai retirar o pedido.")
+                    .Must(q => q == "cliente" || q == "entregador")
+                    .WithMessage("Quem vai retirar deve ser 'cliente' ou 'entregador'.");
+            });
+
+            RuleFor(order => order.Observacoes)
+                .MaximumLength(300).WithMessage("As observações devem ter no máximo 300 caracteres.");
+
             RuleFor(order => order.Items)
                 .NotEmpty().WithMessage("O pedido deve conter pelo menos um item.")
                 .Must(items => items != null && items.Count > 0)

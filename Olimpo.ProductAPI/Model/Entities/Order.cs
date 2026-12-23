@@ -16,6 +16,13 @@
         public string Cep { get; set; }
         public string Complemento { get; set; }
 
+        // Retirada: "cliente" (o próprio cliente busca) ou "entregador" (cliente chama Uber/99 Flash).
+        // Nulo quando o pedido é de entrega.
+        public string? QuemRetira { get; set; }
+
+        // Observações livres do cliente (horário, ponto de referência...)
+        public string? Observacoes { get; set; }
+
         //Informações do pedido
         public decimal Total { get; set; }
         public OrderStatus Status { get; set; } = OrderStatus.Pendente;

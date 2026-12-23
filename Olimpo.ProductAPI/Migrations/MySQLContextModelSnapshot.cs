@@ -61,7 +61,7 @@ namespace Olimpo.ProductAPI.Migrations
                         new
                         {
                             Id = 1L,
-                            CreatedAt = new DateTime(2026, 3, 18, 0, 6, 38, 468, DateTimeKind.Utc).AddTicks(6708),
+                            CreatedAt = new DateTime(2026, 12, 23, 17, 25, 17, 734, DateTimeKind.Utc).AddTicks(1549),
                             Description = "Produtos eletrônicos em geral",
                             IsActive = true,
                             Name = "Eletrônicos"
@@ -69,7 +69,7 @@ namespace Olimpo.ProductAPI.Migrations
                         new
                         {
                             Id = 2L,
-                            CreatedAt = new DateTime(2026, 3, 18, 0, 6, 38, 468, DateTimeKind.Utc).AddTicks(6710),
+                            CreatedAt = new DateTime(2026, 12, 23, 17, 25, 17, 734, DateTimeKind.Utc).AddTicks(1551),
                             Description = "Vestuário e acessórios",
                             IsActive = true,
                             Name = "Roupas"
@@ -77,7 +77,7 @@ namespace Olimpo.ProductAPI.Migrations
                         new
                         {
                             Id = 3L,
-                            CreatedAt = new DateTime(2026, 3, 18, 0, 6, 38, 468, DateTimeKind.Utc).AddTicks(6712),
+                            CreatedAt = new DateTime(2026, 12, 23, 17, 25, 17, 734, DateTimeKind.Utc).AddTicks(1553),
                             Description = "Livros físicos e digitais",
                             IsActive = true,
                             Name = "Livros"
@@ -142,6 +142,14 @@ namespace Olimpo.ProductAPI.Migrations
                         .IsRequired()
                         .HasMaxLength(10)
                         .HasColumnType("varchar(10)");
+
+                    b.Property<string>("Observacoes")
+                        .HasMaxLength(300)
+                        .HasColumnType("varchar(300)");
+
+                    b.Property<string>("QuemRetira")
+                        .HasMaxLength(20)
+                        .HasColumnType("varchar(20)");
 
                     b.Property<string>("Rua")
                         .IsRequired()
@@ -285,7 +293,7 @@ namespace Olimpo.ProductAPI.Migrations
                         {
                             Id = 1L,
                             CategoryId = 1L,
-                            CreatedAt = new DateTime(2026, 3, 18, 0, 6, 38, 468, DateTimeKind.Utc).AddTicks(6853),
+                            CreatedAt = new DateTime(2026, 12, 23, 17, 25, 17, 734, DateTimeKind.Utc).AddTicks(1810),
                             Description = "Notebook de alta performance para jogos",
                             ImageUrl = "https://via.placeholder.com/300",
                             IsActive = true,
@@ -298,7 +306,7 @@ namespace Olimpo.ProductAPI.Migrations
                         {
                             Id = 2L,
                             CategoryId = 2L,
-                            CreatedAt = new DateTime(2026, 3, 18, 0, 6, 38, 468, DateTimeKind.Utc).AddTicks(6855),
+                            CreatedAt = new DateTime(2026, 12, 23, 17, 25, 17, 734, DateTimeKind.Utc).AddTicks(1813),
                             Description = "Camiseta 100% algodão",
                             ImageUrl = "https://via.placeholder.com/300",
                             IsActive = true,
@@ -352,7 +360,7 @@ namespace Olimpo.ProductAPI.Migrations
                         new
                         {
                             Id = 1L,
-                            CreatedAt = new DateTime(2026, 3, 18, 0, 6, 38, 468, DateTimeKind.Utc).AddTicks(6880),
+                            CreatedAt = new DateTime(2026, 12, 23, 17, 25, 17, 734, DateTimeKind.Utc).AddTicks(1839),
                             ProductId = 2L,
                             ReservedStock = 0,
                             Size = "P",
@@ -361,7 +369,7 @@ namespace Olimpo.ProductAPI.Migrations
                         new
                         {
                             Id = 2L,
-                            CreatedAt = new DateTime(2026, 3, 18, 0, 6, 38, 468, DateTimeKind.Utc).AddTicks(6881),
+                            CreatedAt = new DateTime(2026, 12, 23, 17, 25, 17, 734, DateTimeKind.Utc).AddTicks(1843),
                             ProductId = 2L,
                             ReservedStock = 0,
                             Size = "M",
@@ -370,7 +378,7 @@ namespace Olimpo.ProductAPI.Migrations
                         new
                         {
                             Id = 3L,
-                            CreatedAt = new DateTime(2026, 3, 18, 0, 6, 38, 468, DateTimeKind.Utc).AddTicks(6882),
+                            CreatedAt = new DateTime(2026, 12, 23, 17, 25, 17, 734, DateTimeKind.Utc).AddTicks(1845),
                             ProductId = 2L,
                             ReservedStock = 0,
                             Size = "G",

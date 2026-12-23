@@ -34,12 +34,21 @@ namespace Olimpo.ProductAPI.Services
 
             var messages = new List<(string To, string Subject, string Body)>();
 
-            if (!string.IsNullOrWhiteSpace(notificationTo))
-                messages.Add((notificationTo, $"[OLIMPO] Pagamento aprovado - Pedido #{order.Id}", BuildAdminEmailBody(order)));
+            // 1) Email administrativo — aceita vários destinatários separados por vírgula ou ponto e vírgula:
+            //    EmailSettings__NotificationTo = loja@gmail.com,socio@gmail.com
+            var adminRecipients = (notificationTo ?? string.Empty)
+                .Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Distinct(StringComparer.OrdinalIgnoreCase);
 
+            foreach (var adminEmail in adminRecipients)
+                messages.Add((adminEmail, $"[OLIMPO] Pagamento aprovado - Pedido #{order.Id}", BuildAdminEmailBody(order)));
+
+            // 2) Email do cliente
             if (!string.IsNullOrWhiteSpace(order.Email))
                 messages.Add((order.Email, $"Seu pedido #{order.Id} foi confirmado - OLIMPO", BuildCustomerEmailBody(order)));
 
+            // Brevo (API HTTP, porta 443) tem prioridade: o plano gratuito do Render
+            // bloqueia as portas SMTP 25, 465 e 587, então SMTP só funciona local ou em plano pago.
             var brevoApiKey = _configuration["EmailSettings:BrevoApiKey"];
             if (!string.IsNullOrWhiteSpace(brevoApiKey))
             {
@@ -166,12 +175,21 @@ namespace Olimpo.ProductAPI.Services
             }
             else
             {
-                sb.AppendLine("Entrega: Retirada (cliente não informou endereço)");
+                sb.AppendLine(order.QuemRetira == "entregador"
+                    ? "Retirada: por ENTREGADOR (o cliente vai chamar um Uber/99 Flash) — combinar horário de coleta"
+                    : "Retirada: pelo próprio cliente — combinar horário");
+            }
+
+            if (!string.IsNullOrWhiteSpace(order.Observacoes))
+            {
+                sb.AppendLine();
+                sb.AppendLine($"Observações do cliente: {order.Observacoes}");
             }
 
             return sb.ToString();
         }
 
+        // 89.99m -> "R$ 89,99" (formato brasileiro)
         private static string Brl(decimal valor)
             => valor.ToString("C", System.Globalization.CultureInfo.GetCultureInfo("pt-BR"));
 

@@ -172,6 +172,12 @@ namespace Olimpo.ProductAPI.Model.Context
                 entity.Property(e => e.Complemento)
                     .HasMaxLength(250);
 
+                entity.Property(e => e.QuemRetira)
+                    .HasMaxLength(20);
+
+                entity.Property(e => e.Observacoes)
+                    .HasMaxLength(300);
+
                 entity.Property(e => e.Total)
                     .IsRequired()
                     .HasColumnType("decimal(10,2)");
