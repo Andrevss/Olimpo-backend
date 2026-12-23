@@ -34,16 +34,12 @@ namespace Olimpo.ProductAPI.Services
 
             var messages = new List<(string To, string Subject, string Body)>();
 
-            // 1) Email administrativo
             if (!string.IsNullOrWhiteSpace(notificationTo))
                 messages.Add((notificationTo, $"[OLIMPO] Pagamento aprovado - Pedido #{order.Id}", BuildAdminEmailBody(order)));
 
-            // 2) Email do cliente
             if (!string.IsNullOrWhiteSpace(order.Email))
                 messages.Add((order.Email, $"Seu pedido #{order.Id} foi confirmado - OLIMPO", BuildCustomerEmailBody(order)));
 
-            // Brevo (API HTTP, porta 443) tem prioridade: o plano gratuito do Render
-            // bloqueia as portas SMTP 25, 465 e 587, então SMTP só funciona local ou em plano pago.
             var brevoApiKey = _configuration["EmailSettings:BrevoApiKey"];
             if (!string.IsNullOrWhiteSpace(brevoApiKey))
             {
@@ -135,13 +131,14 @@ namespace Olimpo.ProductAPI.Services
             sb.AppendLine($"Cliente: {order.NomeCompleto}");
             sb.AppendLine($"Email do cliente: {order.Email}");
             sb.AppendLine($"Telefone do cliente: {order.Telefone}");
-            sb.AppendLine($"Valor total: R$ {order.Total:F2}");
+            sb.AppendLine($"Valor total: {Brl(order.Total)}");
             sb.AppendLine();
             sb.AppendLine("Itens:");
 
             foreach (var item in order.OrderItems)
             {
-                sb.AppendLine($"- {item.ProductName} | Qtd: {item.Quantity} | Unit: R$ {item.UnitPrice:F2} | Total: R$ {item.TotalPrice:F2}");
+                var tamanho = string.IsNullOrWhiteSpace(item.Size) ? "Único" : item.Size;
+                sb.AppendLine($"- {item.ProductName} | Tamanho: {tamanho} | Qtd: {item.Quantity} | Unit: {Brl(item.UnitPrice)} | Total: {Brl(item.TotalPrice)}");
             }
 
             sb.AppendLine();
@@ -169,11 +166,14 @@ namespace Olimpo.ProductAPI.Services
             }
             else
             {
-                sb.AppendLine("Entrega: Não informada (possível retirada)");
+                sb.AppendLine("Entrega: Retirada (cliente não informou endereço)");
             }
 
             return sb.ToString();
         }
+
+        private static string Brl(decimal valor)
+            => valor.ToString("C", System.Globalization.CultureInfo.GetCultureInfo("pt-BR"));
 
         private static string BuildCustomerEmailBody(Order order)
         {
@@ -185,14 +185,14 @@ namespace Olimpo.ProductAPI.Services
             sb.AppendLine("Obrigado por comprar com a OLIMPO.");
             sb.AppendLine();
             sb.AppendLine($"Pedido: #{order.Id}");
-            sb.AppendLine($"Total pago: R$ {order.Total:F2}");
+            sb.AppendLine($"Total pago: {Brl(order.Total)}");
             sb.AppendLine();
             sb.AppendLine("Resumo da compra:");
 
             foreach (var item in order.OrderItems)
             {
                 var sizeInfo = string.IsNullOrWhiteSpace(item.Size) ? string.Empty : $" | Tam: {item.Size}";
-                sb.AppendLine($"- {item.ProductName}{sizeInfo} | Qtd: {item.Quantity} | R$ {item.TotalPrice:F2}");
+                sb.AppendLine($"- {item.ProductName}{sizeInfo} | Qtd: {item.Quantity} | {Brl(item.TotalPrice)}");
             }
 
             sb.AppendLine();
